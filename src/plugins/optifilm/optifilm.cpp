@@ -10,6 +10,27 @@
 #include "config.h"
 #include <fstream>
 #include "WarnOverlay.h"
+#include "graphEditor_Stability.h"
+#include "pythonBridge.h"
+#include "smartKeyDrag.h"
+#include "pathBatch.h"
+#include "screenFlushDefer.h"
+#include "repaintFixes.h"
+#include "cameraMouseFix.h"
+#include "aoHalfRes.h"
+#include "hookLifetime.h"
+#include "pathThrottle.h"
+#include "optifilmMenu.h"
+#include "liveOptions.h"
+#include "playbackFps.h"
+#include "attrNameCache.h"
+#include "exprParseFix.h"
+#include "windowCalls.h"
+#include "imageExport.h"
+#include "hookSwitch.h"
+#include <filesystem>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
 volatile ULONG g_lastFaultTick = 0;
 // Plugin definitions
 class CPlugin_ScriptUpload : public IServerPluginCallbacks
@@ -36,112 +57,18 @@ class CPlugin_ScriptUpload : public IServerPluginCallbacks
     void OnEdictAllocated(edict_t* edict) override {}
     void OnEdictFreed(const edict_t* edict)  override {}
 };
+
 const char* PLUGIN_VER = "v1";
 static CPlugin_ScriptUpload g_PluginScriptUpload;
 IServerPluginCallbacks* g_pPlugin = &g_PluginScriptUpload;
 
 
-static uintptr_t ifm_base = (uintptr_t)GetModuleHandleW(L"ifm.dll");
+uintptr_t ifm_base = (uintptr_t)GetModuleHandleW(L"ifm.dll");
 static uintptr_t mat_base = (uintptr_t)GetModuleHandleW(L"materialsystem.dll");
 static uintptr_t engine_base = (uintptr_t)GetModuleHandleW(L"engine.dll");
 static uintptr_t vstdlib_base = (uintptr_t)GetModuleHandleW(L"vstdlib.dll");
 HMODULE hQtGui = GetModuleHandleA("qtgui4.dll");
 HMODULE hQtCore = GetModuleHandleA("QtCore4.dll");
-typedef uint32_t _DWORD;
-
-
-
-
-// ------------------ Handle throttling the FK lag on IK Rigs ------------------
-SafetyHookMid g_tlthrottle_hook{};
-int tcount = 0;
-bool allowAfterViewer = false;
-int allowCount = 0;
-void TimeAndLogsThrottle(safetyhook::Context& ctx)
-{
-    if (tcount % 64 == 0 || allowAfterViewer) {
-        tcount = 0;
-        allowCount++;
-        if (allowCount > 200) {
-            allowAfterViewer = false;
-            allowCount = 0;
-        }
-    }
-    else {
-        ctx.eip += 2;
-    }
-    tcount++;
-}
-
-void InstallTimeAndLogsThrottle()
-{
-    g_tlthrottle_hook = safetyhook::create_mid(
-        reinterpret_cast<void*>(ifm_base + 0x304d66),
-        TimeAndLogsThrottle
-    );
-    OutputDebugStringA("[SFM] Installed TimeAndLogsThrottle hook\n");
-}
-// -----------------------------------------------------------------------------
-
-
-
-
-// ------------------ Handle throttling curve recalculation when moving keyframes in the graph editor ------------------
-static LARGE_INTEGER g_freq = {};
-static LARGE_INTEGER g_last = {};
-static bool g_timerInit = false;
-
-static __forceinline bool ShouldRun()
-{
-    if (!g_timerInit)
-    {
-        QueryPerformanceFrequency(&g_freq);
-        QueryPerformanceCounter(&g_last);
-        g_timerInit = true;
-        return true;
-    }
-
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-
-    const double dt = double(now.QuadPart - g_last.QuadPart) / double(g_freq.QuadPart);
-
-    const double target = 1.0 / 60.0;
-
-    if (dt < target)
-        return false;
-
-    g_last = now;
-    return true;
-}
-
-using fnMoveKeyframes = int(__fastcall*)(int _this, void* edx, int a2, float a3,
-    float a4, float a5, int a6, char a7, bool a8, char a9, char a10);
-static fnMoveKeyframes oMoveKeyframes = nullptr;
-static TrampolineHook g_MoveKeyframesHook;
-
-static int __fastcall hkMoveKeyframes(int _this, void* edx, int a2, float a3,
-    float a4, float a5, int a6, char a7, bool a8, char a9, char a10)
-{
-    if (!ShouldRun())
-        return 0;
-
-    return oMoveKeyframes(_this, edx, a2, a3, a4, a5, a6, a7, a8, a9, a10);
-}
-
-bool InstallMoveKeyframesHook()
-{
-    if (!g_MoveKeyframesHook.Install(ifm_base + 0x00C7850, (void*)&hkMoveKeyframes, 6))
-        return false;
-    oMoveKeyframes = g_MoveKeyframesHook.GetOriginal<fnMoveKeyframes>();
-    OutputDebugStringA("[SFM] Installed g_MoveKeyframesHook hook\n");
-    return true;
-}
-// -----------------------------------------------------------------------------
-
-
-
-
 // ------------------ Handle calling vs.materialsystem.g_pMaterialSystem.UncacheUnusedMaterials() on Model viewer closing ------------------
 //Execute uncache method
 using UncacheUnusedMaterials = int(__thiscall*)(void* _this, char a2);
@@ -151,12 +78,33 @@ void executeUncache() {
     int result = fn(matsystemPtr, 0);
 }
 
+// uncaching right when the browser closes could free the materials of the model you just picked before it's loaded
+// (crash: new session, load the same model again, it draws with a freed texture)
+// so wait 2s, SFM loads the picked model right after the dialog closes so by then it holds its materials
+constexpr UINT kUncacheDelayMs = 2000;
+UINT_PTR g_uncacheTimer = 0;
+
+void CALLBACK DelayedUncache(HWND, UINT, UINT_PTR, DWORD)
+{
+    KillTimer(nullptr, g_uncacheTimer);
+    g_uncacheTimer = 0;
+    if (Opt::memclear)
+        executeUncache();
+}
+
+void scheduleUncache()
+{
+    if (g_uncacheTimer)
+        KillTimer(nullptr, g_uncacheTimer); // closed again, start the wait over
+    g_uncacheTimer = SetTimer(nullptr, 0, kUncacheDelayMs, &DelayedUncache);
+}
+
 typedef uint32_t* (__thiscall* fnQPaintDevice_MDLSelector)( uint32_t* _this, char a2);
 fnQPaintDevice_MDLSelector oQPaintDevice_MDLSelector = nullptr;
 uint32_t* __fastcall hkQPaintDevice_MDLSelector(uint32_t* _this, void* edx, char a2)
 {
-    allowAfterViewer = true;
-    executeUncache();
+    if (Opt::memclear)
+        scheduleUncache();
     return oQPaintDevice_MDLSelector(_this, a2);
 }
 
@@ -189,9 +137,8 @@ typedef uint32_t* (__thiscall* fnQPaintDevice_CAssetPickerFrame)(uint32_t* _this
 fnQPaintDevice_CAssetPickerFrame oQPaintDevice_CAssetPickerFrame = nullptr;
 uint32_t* __fastcall hkQPaintDevice_CAssetPickerFrame(uint32_t* _this, void* edx)
 {
-    allowAfterViewer = true;
-    OutputDebugStringA("[SFM] BSP Asset uncache\n");
-    executeUncache();
+    if (Opt::memclear)
+        scheduleUncache();
     return oQPaintDevice_CAssetPickerFrame(_this);
 }
 
@@ -238,14 +185,29 @@ const char* GetClassName(void* pWidget)
 typedef void(__fastcall* fnQWidget_update)(void* ecx, void* edx);
 typedef void(__thiscall* fnSetMaxHeight)(void* pWidget, int height);
 typedef void(__thiscall* fnSetUpdatesEnabled)(void* pWidget, bool update);
+
+
 typedef void* (__thiscall* fnQObject_parent)(void* pThis);
 fnQWidget_update oQWidget_update = nullptr;
 TrampolineHook g_QWidgetUpdateHook;
 void* g_pTimestripWidgetLowerTimeline = nullptr;
 void* g_pTimestripWidgetLowerMotion = nullptr;
 void* g_pTimestripWidgetLowerGraph = nullptr;
+
 typedef void(__thiscall* fnQWidget_hide)(void* ecx);
 bool lowerHidden = false;
+
+// class name of a widget's parent is one of ours, false for no parent
+static bool ParentIs(void* pWidget, const char* name)
+{
+    static fnQObject_parent QObject_parent = (fnQObject_parent)GetProcAddress(hQtCore, "?parent@QObject@@QBEPAV1@XZ");
+    void*       parent = QObject_parent ? QObject_parent(pWidget) : nullptr;
+    const char* cls    = parent ? GetClassName(parent) : nullptr;
+    return cls && strcmp(cls, name) == 0;
+}
+
+// watches update() calls until all three lower timestrips showed up, then takes itself out
+// every update goes through untouched, it only looks at who's calling
 void __fastcall hkQWidget_update(void* pWidget, void* edx)
 {
     if (pWidget && !lowerHidden)
@@ -260,16 +222,10 @@ void __fastcall hkQWidget_update(void* pWidget, void* edx)
             const char* className = *(const char**)((uintptr_t)pMetaObject + 4);
             if (className && strcmp(className, "CQLowerTimestripWidget") == 0)
             {
-                void* pParent = nullptr;
-                fnQObject_parent QObject_parent =
-                    (fnQObject_parent)GetProcAddress(hQtCore, "?parent@QObject@@QBEPAV1@XZ");
-                if (strcmp(GetClassName(QObject_parent(pWidget)), "CQGraphEditorWindow") == 0) {
+                if (ParentIs(pWidget, "CQGraphEditorWindow"))
                     g_pTimestripWidgetLowerGraph = pWidget;
-                }
-                if (strcmp(GetClassName(QObject_parent(pWidget)), "CQTimelineEditor") == 0) {
+                if (ParentIs(pWidget, "CQTimelineEditor"))
                     g_pTimestripWidgetLowerTimeline = pWidget;
-                }
-                
             }
 
             if (className && strcmp(className, "CQMotionEditorLowerTimestripWidget") == 0)
@@ -283,6 +239,7 @@ void __fastcall hkQWidget_update(void* pWidget, void* edx)
                 static fnQWidget_hide QWidget_hide = nullptr;
                 static fnSetMaxHeight QWidget_maxHeight = nullptr;
                 static fnSetUpdatesEnabled QWidget_updatesEnabled = nullptr;
+                
                     
                 QWidget_hide = (fnQWidget_hide)GetProcAddress(hQtGui, "?hide@QWidget@@QAEXXZ");
                 QWidget_maxHeight = (fnSetMaxHeight)GetProcAddress(hQtGui, "?setMaximumHeight@QWidget@@QAEXH@Z");
@@ -291,28 +248,28 @@ void __fastcall hkQWidget_update(void* pWidget, void* edx)
 
                 if (QWidget_hide && QWidget_maxHeight)
                 {
-                    //QWidget_hide(g_pTimestripWidgetLowerTimeline);
-                    QWidget_updatesEnabled(g_pTimestripWidgetLowerTimeline,false);
-                    //QWidget_hide(g_pTimestripWidgetLowerMotion);
-                    QWidget_updatesEnabled(g_pTimestripWidgetLowerMotion, false);
-                    //QWidget_hide(g_pTimestripWidgetLowerGraph);
-                    QWidget_updatesEnabled(g_pTimestripWidgetLowerGraph, false);
-                    
+                    // guarded so the live toggle never touches a dead widget, Qt nulls them
+                    typedef void(__cdecl* fnGuard)(void** ptr);
+                    fnGuard addGuard = (fnGuard)GetProcAddress(hQtCore, "?addGuard@QMetaObject@@SAXPAPAVQObject@@@Z");
+                    addGuard(&g_pTimestripWidgetLowerTimeline);
+                    addGuard(&g_pTimestripWidgetLowerMotion);
+                    addGuard(&g_pTimestripWidgetLowerGraph);
+                    QWidget_updatesEnabled(g_pTimestripWidgetLowerTimeline, !Opt::timelineFPSBoost);
+                    QWidget_updatesEnabled(g_pTimestripWidgetLowerMotion, !Opt::timelineFPSBoost);
+                    QWidget_updatesEnabled(g_pTimestripWidgetLowerGraph, !Opt::timelineFPSBoost);
+
                     lowerHidden = true;
-                       
+
                 }
             }
             
         }
     }
 
-    if (oQWidget_update) {
-        oQWidget_update(pWidget, edx);
-        if (lowerHidden) {
-            g_QWidgetUpdateHook.Remove();
-            OutputDebugStringA("[SFM] Removed lower timeline and hook\n");
-        }
-    }
+    // used to only go through once the graph editor view had shown up, every update before that got dropped
+    oQWidget_update(pWidget, edx);
+    if (lowerHidden)
+        g_QWidgetUpdateHook.Remove();
 }
 
 bool InstallQWidgetUpdateHook()
@@ -326,55 +283,34 @@ bool InstallQWidgetUpdateHook()
     oQWidget_update = g_QWidgetUpdateHook.GetOriginal<fnQWidget_update>();
     return true;
 }
+
+// timeline number centering patch + lower timestrip updates, flips both ways for the live toggle
+// Patch horrible inefficient Timeline numbers centering method out, makes it right aligned but who cares
+//Literally saves 5-10 frames
+static const uintptr_t kTimelineCenter = 0x19BCAB;
+static BYTE g_timelineOrig[17];
+void ApplyTimelineBoost()
+{
+    static bool saved = false;
+    if (!saved)
+    {
+        memcpy(g_timelineOrig, (void*)(ifm_base + kTimelineCenter), sizeof(g_timelineOrig));
+        saved = true;
+    }
+    BYTE nops[sizeof(g_timelineOrig)];
+    memset(nops, 0x90, sizeof(nops));
+    Patch::WriteBytes((void*)(ifm_base + kTimelineCenter), Opt::timelineFPSBoost ? nops : g_timelineOrig, sizeof(nops));
+
+    // timestrips not found yet = the update hook sets them when it finds them
+    if (!lowerHidden)
+        return;
+    fnSetUpdatesEnabled setUpdates = (fnSetUpdatesEnabled)GetProcAddress(hQtGui, "?setUpdatesEnabled@QWidget@@QAEX_N@Z");
+    for (void* w : {g_pTimestripWidgetLowerTimeline, g_pTimestripWidgetLowerMotion, g_pTimestripWidgetLowerGraph})
+        if (w)
+            setUpdates(w, !Opt::timelineFPSBoost);
+}
 // -----------------------------------------------------------------------------
 
-
-// ------------------ Not used yet, maybe in the future ------------------
-#include <intrin.h>
-struct FakeQRect32 {
-    int xp1; int yp1; int xp2; int yp2;
-};
-
-static safetyhook::InlineHook g_boundingRectHook;
-FakeQRect32* __fastcall hooked_boundingRect(void* thiz, void* edx, FakeQRect32* result_ptr, void* qstring_ptr)
-{
-    uintptr_t returnAddress = reinterpret_cast<uintptr_t>(_ReturnAddress());
-    uintptr_t callAddress = ifm_base + 0x19BCB6;
-
-    if (returnAddress > callAddress && returnAddress <= callAddress + 7) {
-        if (result_ptr) {
-            result_ptr->xp1 = 0;
-            result_ptr->yp1 = 0;
-            result_ptr->xp2 = -1; 
-            result_ptr->yp2 = -1;
-        }
-        return result_ptr;
-    }
-    return g_boundingRectHook.thiscall<FakeQRect32*>(thiz, result_ptr, qstring_ptr);
-}
-
-void setupBoundingRectHook() {
-    HMODULE qtModule = hQtGui;
-    if (!qtModule) return;
-
-    auto target_func = reinterpret_cast<void*>(GetProcAddress(qtModule, "?boundingRect@QFontMetrics@@QBE?AVQRect@@ABVQString@@@Z"));
-
-    if (target_func) {
-        g_boundingRectHook = safetyhook::create_inline(target_func, reinterpret_cast<void*>(hooked_boundingRect));
-    }
-}
-
-bool patchVstOnExit = false;
-bool CheckVstdlibBytes(const std::filesystem::path& dllPath)
-{
-    uint8_t expected[] = { 0x40, 0x00, 0x8D, 0x4E, 0x08, 0xE8, 0xA8, 0x53, 0x00, 0x00, 0x8B, 0x4E, 0x20, 0x8D, 0x41, 0xFF, 0xF7, 0xD0 };
-    uint8_t actual[sizeof(expected)];
-
-    if (!Patch::ReadFileBytes(dllPath.string().c_str(), 0xCE0E, actual, sizeof(actual)))
-        return false;
-
-    return memcmp(actual, expected, sizeof(expected)) == 0;
-}
 // -----------------------------------------------------------------------------
 
 using fnProcessAnimationDrivenValues = int(__cdecl*)(int, int*, int, int, float*);
@@ -404,6 +340,8 @@ static int CallProcessAnimSafe(int a1, int* a2, int a3, int a4, float* a5)
 
 static int __cdecl hkProcessAnimationDrivenValues(int a1, int* a2, int a3, int a4, float* a5)
 {
+    if (!Opt::stopMDLCrash)
+        return oProcessAnimationDrivenValues(a1, a2, a3, a4, a5);
     g_lastFaultRip = 0;
     int result = CallProcessAnimSafe(a1, a2, a3, a4, a5);
     if (g_lastFaultRip){
@@ -428,9 +366,363 @@ bool InstallProcessAnimHook()
     return true;
 }
 
+
+// ------------------ Handle reading the live options ------------------
+// boot and the Settings menu both go through here, everything gets read so nothing gets pruned
+// -----------------------------------------------------------------------------
+// windows 11 = build 22000+, RtlGetVersion because GetVersionEx lies without a manifest
+static bool IsWindows11()
+{
+    using fnRtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    static const bool win11 = [] {
+        auto fn = reinterpret_cast<fnRtlGetVersion>(GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion"));
+        OSVERSIONINFOW v = {sizeof(v)};
+        return fn && fn(&v) == 0 && v.dwMajorVersion >= 10 && v.dwBuildNumber >= 22000;
+    }();
+    return win11;
+}
+
+static void ReadOptions(Config& cfg)
+{
+    Opt::memclear             = cfg.GetBool("memclear");
+    Opt::smartKeyDrag         = cfg.GetBool("smartKeyDrag");
+    Opt::smartKeyDrag_minMs   = cfg.GetInt("smartKeyDrag_minMs", 16);
+    Opt::reduceFKLag          = cfg.GetBool("reduceFKLag");
+    Opt::timelineFPSBoost     = cfg.GetBool("timelineFPSBoost");
+    Opt::stopMDLCrash         = cfg.GetBool("stopMDLCrash");
+    Opt::graphEditorStability = cfg.GetBool("graphEditorStability");
+    Opt::batchMotionPath      = cfg.GetBool("batchMotionPath");
+    Opt::deferScreenFlush     = cfg.GetBool("deferScreenFlush", true);
+    Opt::flashGuard           = IsWindows11(); // part of deferScreenFlush on win11, not a setting
+    Opt::pathPulseLimit       = cfg.GetBool("pathPulseLimit");
+    Opt::pathPulseHz          = cfg.GetInt("pathPulseHz", 30);
+    Opt::editorRepaintFix     = cfg.GetBool("editorRepaintFix");
+    Opt::viewportPaintDedupe  = cfg.GetBool("viewportPaintDedupe", true);
+    Opt::cameraMouseFix       = cfg.GetBool("cameraMouseFix", true);
+    Opt::aoHalfRes            = cfg.GetBool("aoHalfRes", false);
+    Opt::aoHalfResRaw         = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes;
+    Opt::aoTemporalPercent    = float(atof(cfg.GetString("aoTemporalPercent", "10")));
+    Opt::aoResolution         = cfg.GetInt("aoResolution", 0);
+    Opt::attrNameCache        = cfg.GetBool("attrNameCache", true);
+    Opt::fastExprParse        = cfg.GetBool("fastExprParse", true);
+    Opt::timerResolution1ms   = cfg.GetBool("timerResolution1ms", true);
+    Opt::uiPlaybackCap        = cfg.GetBool("uiPlaybackCap", true);
+    Opt::uiPlaybackCapHz      = cfg.GetInt("uiPlaybackCapHz", 60);
+    Opt::sfmPriority          = cfg.GetBool("sfmPriority", true);
+    Opt::keepWindowDC         = cfg.GetBool("keepWindowDC", false);
+    Opt::cacheDisplayQueries  = cfg.GetBool("cacheDisplayQueries", true);
+    Opt::skipHiddenPresent    = cfg.GetBool("skipHiddenPresent", false);
+    Opt::unfocusedFullSpeed   = cfg.GetBool("unfocusedFullSpeed", true);
+    Opt::cameraFovSync        = cfg.GetBool("cameraFovSync", true);
+    Opt::elementViewerCap     = cfg.GetBool("elementViewerCap", true);
+    Opt::elementViewerCapHz   = cfg.GetInt("elementViewerCapHz", 10);
+    Opt::f6AllToggle          = cfg.GetBool("f6AllToggle", false);
+    Opt::asyncImageExport     = cfg.GetBool("asyncImageExport", true);
+    Opt::fastPngCompression   = cfg.GetBool("fastPngCompression", false);
+    Opt::externalPngEncoder   = cfg.GetBool("externalPngEncoder", true);
+    Opt::warnOverlay          = cfg.GetBool("warnOverlay", true);
+    Opt::avgFpsCounter        = cfg.GetBool("avgFpsCounter", true);
+}
+
+// Settings menu reads whats running from here, -1 = not a live option
+extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
+{
+    struct { const char* name; bool* flag; } bools[] = {
+        {"memclear", &Opt::memclear}, {"smartKeyDrag", &Opt::smartKeyDrag}, {"reduceFKLag", &Opt::reduceFKLag},
+        {"timelineFPSBoost", &Opt::timelineFPSBoost}, {"stopMDLCrash", &Opt::stopMDLCrash},
+        {"graphEditorStability", &Opt::graphEditorStability}, {"batchMotionPath", &Opt::batchMotionPath},
+        {"deferScreenFlush", &Opt::deferScreenFlush}, {"pathPulseLimit", &Opt::pathPulseLimit},
+        {"editorRepaintFix", &Opt::editorRepaintFix}, {"viewportPaintDedupe", &Opt::viewportPaintDedupe},
+        {"cameraMouseFix", &Opt::cameraMouseFix}, {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
+        {"attrNameCache", &Opt::attrNameCache}, {"fastExprParse", &Opt::fastExprParse},
+        {"timerResolution1ms", &Opt::timerResolution1ms}, {"uiPlaybackCap", &Opt::uiPlaybackCap},
+        {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
+        {"cacheDisplayQueries", &Opt::cacheDisplayQueries}, {"skipHiddenPresent", &Opt::skipHiddenPresent},
+        {"unfocusedFullSpeed", &Opt::unfocusedFullSpeed}, {"elementViewerCap", &Opt::elementViewerCap},
+        {"cameraFovSync", &Opt::cameraFovSync}, {"f6AllToggle", &Opt::f6AllToggle},
+        {"asyncImageExport", &Opt::asyncImageExport}, {"fastPngCompression", &Opt::fastPngCompression},
+        {"externalPngEncoder", &Opt::externalPngEncoder}, {"warnOverlay", &Opt::warnOverlay},
+        {"avgFpsCounter", &Opt::avgFpsCounter}};
+    for (auto& b : bools)
+        if (name && strcmp(name, b.name) == 0)
+            return *b.flag ? 1 : 0;
+    if (name && strcmp(name, "smartKeyDrag_minMs") == 0)
+        return Opt::smartKeyDrag_minMs;
+    if (name && strcmp(name, "pathPulseHz") == 0)
+        return Opt::pathPulseHz;
+    if (name && strcmp(name, "uiPlaybackCapHz") == 0)
+        return Opt::uiPlaybackCapHz;
+    if (name && strcmp(name, "aoResolution") == 0)
+        return Opt::aoResolution;
+    if (name && strcmp(name, "elementViewerCapHz") == 0)
+        return Opt::elementViewerCapHz;
+    return -1;
+}
+
+// ------------------ Handle the 1ms timer resolution (timerResolution1ms) ------------------
+// SFM's loop sleeps/waits on timers, how fast those wake up depends on the windows timer resolution
+// windows only goes to 1ms if some app asks for it (browsers, discord...), otherwise ~15.6ms
+// so SFM's pacing changed depending on what else was open, now we ask for 1ms ourselves
+// -----------------------------------------------------------------------------
+static void ApplyTimerResolution()
+{
+    static bool active = false;
+    if (Opt::timerResolution1ms == active)
+        return;
+    if (Opt::timerResolution1ms)
+        timeBeginPeriod(1);
+    else
+        timeEndPeriod(1);
+    active = Opt::timerResolution1ms;
+    LOG("1ms timer resolution %s\n", active ? "ON" : "OFF");
+}
+
+// ------------------ Handle other apps stealing SFM's fps (sfmPriority) ------------------
+// SFM's frame leans on the GPU + compositor way more than games do (GDI copies of every Qt panel)
+// so a browser/steam page animating on another monitor, or SFM not being the focused window, costs a lot
+// 1. GPU scheduling priority above normal, windows' GPU scheduler runs SFM's work ahead of other apps
+// 2. opt out of power throttling, otherwise unfocused SFM can land on slow cores + get lazy timers
+// 3. process priority above normal
+// -----------------------------------------------------------------------------
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+#define PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION 0x4
+#endif
+
+static void ApplyPriority()
+{
+    static int active = -1;
+    if (active == int(Opt::sfmPriority))
+        return;
+    active = Opt::sfmPriority;
+
+    // D3DKMT_SCHEDULINGPRIORITYCLASS: 2 = normal, 3 = above normal (higher needs admin)
+    using fnGpuPriority = LONG(APIENTRY*)(HANDLE process, int priority);
+    if (auto gpuPriority = (fnGpuPriority)GetProcAddress(GetModuleHandleA("gdi32.dll"), "D3DKMTSetProcessSchedulingPriorityClass"))
+        gpuPriority(GetCurrentProcess(), active ? 3 : 2);
+
+    // ControlMask = what we decide, StateMask 0 = never throttle, ControlMask 0 = let windows decide again
+    PROCESS_POWER_THROTTLING_STATE state = {};
+    state.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    state.ControlMask = active ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION : 0;
+    state.StateMask   = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+
+    SetPriorityClass(GetCurrentProcess(), active ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+    LOG("SFM priority boost %s\n", active ? "ON" : "OFF");
+}
+
+// ------------------ Handle the engine slowing down when SFM isn't focused (unfocusedFullSpeed) ------------------
+// CEngine::Frame starts with: if (!game->IsActiveApp()) inputsystem->SleepUntilInput(50)
+// so every engine frame waits up to 50ms for a new window message while the engine thinks SFM is in the background
+// that flag (CGame+52) is set by WM_ACTIVATEAPP on the engine's hidden window, and also forced off
+// whenever the engine detaches its input (simulation off), even while SFM is focused
+// the jnz that skips the sleep becomes a jmp, and every flip of the flag gets logged so wrong flips show up
+// -----------------------------------------------------------------------------
+static const uintptr_t kFocusSleepJump = 0x1CF368; // jnz short (IsActiveApp) -> jmp short
+static const uintptr_t kAppActivate    = 0x1D2A00; // CGame::AppActivate, __thiscall (game, bool active)
+static const uintptr_t kGameObject     = 0x40BD70; // the CGame object, +52 = bool active app
+static SafetyHookInline g_appActivateHook;
+
+// only logged focus flips, with the logging commented out it'd just be a hook doing nothing, so it isn't made
+[[maybe_unused]] static void __fastcall hkAppActivate(BYTE* game, void* /*edx*/, bool active)
+{
+    //if (game[52] != BYTE(active))
+    //{
+    //    DWORD pid = 0;
+    //    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    //    const bool focused = pid == GetCurrentProcessId();
+    //    LOG("engine focus flag -> %s (SFM %s the focused app)%s\n", active ? "active" : "inactive",
+    //        focused ? "is" : "isn't", !active && focused ? ", engine would throttle while focused" : "");
+    //}
+    g_appActivateHook.thiscall<void>(game, active);
+}
+
+static void ApplyUnfocusedFullSpeed()
+{
+    BYTE* jump = reinterpret_cast<BYTE*>(engine_base + kFocusSleepJump);
+    // test al,al right before, push 32h (the 50ms) where the sleep is
+    static const bool ok = engine_base && jump[-2] == 0x84 && jump[-1] == 0xC0 && (jump[0] == 0x75 || jump[0] == 0xEB) &&
+                           jump[1] == 0x1A && jump[0x18] == 0x6A && jump[0x19] == 0x32;
+    if (!ok)
+    {
+        static bool logged = false;
+        if (!logged)
+            LOG("unfocused full speed: engine.dll doesn't match, not applied\n");
+        logged = true;
+        return;
+    }
+    BYTE op = Opt::unfocusedFullSpeed ? 0xEB : 0x75;
+    if (jump[0] != op)
+        Patch::WriteBytes(jump, &op, 1);
+}
+
+static void InstallUnfocusedFullSpeed()
+{
+    ApplyUnfocusedFullSpeed();
+    //static const BYTE kPrologue[] = {0x55, 0x8B, 0xEC, 0x80, 0x3D}; // push ebp; mov ebp,esp; cmp byte ptr [textmode], 0
+    //if (engine_base && memcmp(reinterpret_cast<void*>(engine_base + kAppActivate), kPrologue, sizeof(kPrologue)) == 0)
+    //{
+    //    g_appActivateHook = safetyhook::create_inline(reinterpret_cast<void*>(engine_base + kAppActivate),
+    //                                                  reinterpret_cast<void*>(&hkAppActivate));
+    //    atexit([] { ForgetIfTargetUnloaded(g_appActivateHook); });
+    //}
+    LOG("unfocused full speed installed (now %s), engine thinks SFM is %s\n", Opt::unfocusedFullSpeed ? "ON" : "OFF",
+        engine_base && reinterpret_cast<BYTE*>(engine_base + kGameObject)[52] ? "active" : "inactive");
+}
+
+// ------------------ Handle the camera FOV lagging a frame behind (cameraFovSync) ------------------
+// camlog showed it: during playback / scrubbing the fov a frame renders with is the one from the previous render,
+// the position is current, so a move + zoom together wobbles. stepping hides it, the paused view re-renders and catches up
+// CMovieDoc::SetupRenderState evaluates the scene with one g_pDmElementFramework->Operate() pass,
+// something in the fov's chain runs before what feeds it, so the camera's fieldOfView only catches up next pass
+// a second Operate right after only reruns operators whose inputs changed in the first, that brings the fov up to date
+// -----------------------------------------------------------------------------
+static const uintptr_t kAfterOperate   = 0x2AE7CF; // SetupRenderState, right after the Operate() call
+static const uintptr_t kElementFramework = 0xE9CCF8; // ifm's g_pDmElementFramework, vtable +2Ch = Operate()
+static SafetyHookMid   g_operateHook;
+
+static void OnAfterOperate(safetyhook::Context&)
+{
+    if (!Opt::cameraFovSync)
+        return;
+    void* framework = *reinterpret_cast<void**>(ifm_base + kElementFramework);
+    if (!framework)
+        return;
+    //LARGE_INTEGER t0, t1;
+    //QueryPerformanceCounter(&t0);
+    using fnOperate = void(__thiscall*)(void*);
+    (*reinterpret_cast<fnOperate**>(framework))[0x2C / 4](framework);
+    //QueryPerformanceCounter(&t1);
+    //// what the extra pass costs, every 600 passes
+    //static LARGE_INTEGER freq = {};
+    //static double total = 0.0, worst = 0.0;
+    //static int    count = 0;
+    //if (!freq.QuadPart)
+    //    QueryPerformanceFrequency(&freq);
+    //const double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart);
+    //total += ms;
+    //worst = ms > worst ? ms : worst;
+    //if (++count == 600)
+    //{
+    //    LOG("camera fov sync: extra scene pass %.3f ms avg, %.3f ms worst\n", total / count, worst);
+    //    total = worst = 0.0;
+    //    count = 0;
+    //}
+}
+
+static void InstallCameraFovSync()
+{
+    // mov ecx,[fw]; mov edx,[ecx]; mov eax,[edx+2Ch]; call eax | mov ecx,[g_VProfCurrentProfile]
+    const BYTE* site = reinterpret_cast<const BYTE*>(ifm_base + kAfterOperate);
+    static const BYTE kCall[] = {0x8B, 0x11, 0x8B, 0x42, 0x2C, 0xFF, 0xD0, 0x8B, 0x0D};
+    if (memcmp(site - 7, kCall, sizeof(kCall)) != 0 || site[-13] != 0x8B || site[-12] != 0x0D ||
+        *reinterpret_cast<const uintptr_t*>(site - 11) != ifm_base + kElementFramework)
+    {
+        LOG("camera fov sync: ifm.dll doesn't match, not installed\n");
+        return;
+    }
+    g_operateHook = safetyhook::create_mid(reinterpret_cast<void*>(ifm_base + kAfterOperate), OnAfterOperate);
+    atexit([] { ForgetIfTargetUnloaded(g_operateHook); });
+    LOG("camera fov sync %s (now %s)\n", g_operateHook ? "installed" : "failed", Opt::cameraFovSync ? "ON" : "OFF");
+}
+
+static bool g_f6AllOn = true; // false = F6 turned everything off, the cfg values coming back resets it
+
+// ------------------ Handle hooks only being there while they're needed ------------------
+// every feature installs at boot, then this takes out every hook whose option(s) are off and puts back the ones
+// that are on, so a setting turned off in Settings leaves SFM's original code, no restart
+// boot, Settings (Optifilm_ApplyConfig) and F6 all end up here, all on SFM's main thread
+// -----------------------------------------------------------------------------
+static UINT_PTR g_f6Timer = 0;
+static void CALLBACK F6Timer(HWND, UINT, UINT_PTR, DWORD);
+
+static void RefreshHooks()
+{
+    Switch(g_QPaintDeviceHook, Opt::memclear);
+    Switch(g_QPaintDeviceHook_Asset, Opt::memclear);
+    Switch(g_ProcessAnimHook, Opt::stopMDLCrash);
+    Switch(g_QWidgetUpdateHook, Opt::timelineFPSBoost); // removes itself once it found the timestrips
+    Switch(g_operateHook, Opt::cameraFovSync);
+    RefreshSmartKeyDragHooks();
+    RefreshPathBatchHooks();
+    RefreshPathThrottleHook();
+    RefreshRepaintFixHooks();
+    RefreshCameraMouseHook();
+    RefreshAOHalfResHooks();
+    RefreshScreenFlushHooks();
+    RefreshGraphEditorStabilityHooks();
+    RefreshPlaybackFpsHook();
+    RefreshAttrNameCacheHook();
+    RefreshExprParseHook();
+    RefreshWindowCallHooks();
+    RefreshImageExportHooks();
+    // F6 key: thread timer, only while the option is on
+    if (Opt::f6AllToggle && !g_f6Timer)
+        g_f6Timer = SetTimer(nullptr, 0, 50, F6Timer);
+    else if (!Opt::f6AllToggle && g_f6Timer)
+    {
+        KillTimer(nullptr, g_f6Timer);
+        g_f6Timer = 0;
+    }
+}
+
+// Settings menu calls this (ctypes) after saving the cfg
+extern "C" __declspec(dllexport) void Optifilm_ApplyConfig()
+{
+    Config cfg;
+    if (!cfg.Load("optifilm.cfg"))
+        return;
+    const bool timeline = Opt::timelineFPSBoost;
+    ReadOptions(cfg);
+    g_f6AllOn = true;
+    if (Opt::timelineFPSBoost != timeline)
+        ApplyTimelineBoost();
+    ApplyTimerResolution();
+    ApplyPriority();
+    ApplyUnfocusedFullSpeed();
+    RefreshHooks();
+    LOG("options reapplied from the Settings menu\n");
+}
+
+// ------------------ Handle F6 all options on/off (f6AllToggle, for comparing) ------------------
+// first press turns everything off, next turns everything on, only while SFM is the focused window
+// doesnt touch the cfg, any Settings change or a restart puts the real values back
+// -----------------------------------------------------------------------------
+static void SetAllOptions(bool on)
+{
+    for (bool* f : {&Opt::memclear, &Opt::smartKeyDrag, &Opt::reduceFKLag, &Opt::timelineFPSBoost, &Opt::stopMDLCrash,
+                    &Opt::graphEditorStability, &Opt::batchMotionPath, &Opt::deferScreenFlush, &Opt::pathPulseLimit,
+                    &Opt::editorRepaintFix, &Opt::viewportPaintDedupe, &Opt::cameraMouseFix, &Opt::aoHalfRes,
+                    &Opt::attrNameCache, &Opt::fastExprParse, &Opt::timerResolution1ms,
+                    &Opt::uiPlaybackCap, &Opt::sfmPriority, &Opt::keepWindowDC,
+                    &Opt::cacheDisplayQueries, &Opt::skipHiddenPresent, &Opt::unfocusedFullSpeed,
+                    &Opt::elementViewerCap, &Opt::cameraFovSync, &Opt::asyncImageExport})
+        *f = on;
+    ApplyTimelineBoost();
+    ApplyTimerResolution();
+    ApplyPriority();
+    ApplyUnfocusedFullSpeed();
+    RefreshHooks();
+    LOG("F6: all options %s\n", on ? "ON" : "OFF");
+}
+
+static void CALLBACK F6Timer(HWND, UINT, UINT_PTR, DWORD)
+{
+    static bool wasDown = false;
+    bool&       allOn   = g_f6AllOn;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    const bool down = Opt::f6AllToggle && pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F6) & 0x8000);
+    if (down && !wasDown)
+    {
+        allOn = !allOn;
+        SetAllOptions(allOn);
+    }
+    wasDown = down;
+}
+
 bool CPlugin_ScriptUpload::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceFn gameServerFactory)
 {
-
     LOG("Optifilm Patch loading...\n");
     if (ifm_base == NULL)
     {
@@ -444,48 +736,50 @@ bool CPlugin_ScriptUpload::Load(CreateInterfaceFn interfaceFactory, CreateInterf
 
     ifm_base = (uintptr_t)GetModuleHandleW(L"ifm.dll");
 
-    if (cfg.GetBool("opt1_memclear")) {
-        InstallQPaintDeviceHook();
-        InstallQPaintDeviceHookAsset();
-    }
-    if (cfg.GetBool("opt2_noKeyLag")) {
-        InstallMoveKeyframesHook();
-    }
-    if (cfg.GetBool("opt3_reduceFKLag")) {
-        InstallTimeAndLogsThrottle();
-    }
-    
-    if (cfg.GetBool("opt4_timelineFPSBoost")) {
-        InstallQWidgetUpdateHook();
-        // Patch horrible inefficient Timeline numbers centering method out, makes it right aligned but who cares
-        //Literally saves 5-10 frames
-        //setupBoundingRectHook();
-        BYTE patch[] = { 0x90, 0x90, 0x90, 0x90, 0x90,
-                     0x90, 0x90, 0x90, 0x90, 0x90,
-                     0x90, 0x90, 0x90, 0x90, 0x90,
-                     0x90, 0x90 };
-        Patch::WriteBytes((void*)(ifm_base + 0x19BCAB), patch, sizeof(patch));
-    }
+    // hooks always go in, the flags decide if they do anything
+    ReadOptions(cfg);
+    InstallQPaintDeviceHook();
+    InstallQPaintDeviceHookAsset();
+    InstallSmartKeyDrag();
+    InstallMotionPathBatching();
+    InstallMotionPathPulseLimit();
+    InstallViewportEditorRepaintFix();
+    InstallViewportPaintDedupe();
+    InstallElementViewerCap();
+    InstallCameraMouseFix();
+    InstallAOHalfRes();
+    InstallScreenFlushDeferral();
+    InstallPathResampleThrottle();
+    InstallQWidgetUpdateHook();
+    ApplyTimelineBoost();
+    InstallProcessAnimHook();
+    Install_KeypressTimelineDisable();
+    InstallPlaybackFps();
+    InstallAttrNameCache();
+    InstallExprParseFix();
+    ApplyTimerResolution();
+    ApplyPriority();
+    InstallWindowCallFixes();
+    InstallUnfocusedFullSpeed();
+    InstallCameraFovSync();
+    InstallImageExport();
 
-    if (cfg.GetBool("opt5_enginePump2ms")) {
-        //Engine-Pump 20ms wait --> 8ms
-        double delay = 0.008;
-        Patch::WriteBytes((void*)(engine_base + 0x361470), &delay, sizeof(double));
-        OutputDebugStringA("[SFM] Reduced Engine Pump wait to 2ms\n");
-    }
-    
-    if (cfg.GetBool("opt6_skipResMsg")) {
+    // only matters at boot, restart only
+    if (cfg.GetBool("skipResMsg")) {
         BYTE patch[] = { 0x90, 0x90, 0x8B, 0xCE, 0xE8, 0x12,
             0x8C, 0x6D, 0x00, 0x3B, 0x86, 0x2C, 0x04, 0x00,
              0x00 , 0xE9 , 0x8C , 0x00 , 0x00 , 0x00 , 0x90};
         Patch::WriteBytes((void*)(ifm_base + 0x2BE0A5), patch, sizeof(patch));
     }
 
-    if (cfg.GetBool("opt7_stopMDLCrash")) {
-        InstallProcessAnimHook();
-    }
-   
+    // clean out options that dont exist anymore, keep this after the last cfg.Get
+    cfg.PruneUnused();
 
-    //CreateThread(nullptr, 0, KeyMonitorThread, nullptr, 0, nullptr);
+    // Optifilm menu next to Help
+    InstallOptifilmMenu((std::filesystem::current_path() / "workshop" / "addons" / "config" / "optifilm.cfg").string());
+
+    // hooks for options that are off come back out (F6's timer too, it's only there while f6AllToggle is on)
+    RefreshHooks();
+
     return true;
 }

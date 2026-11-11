@@ -1,4 +1,4 @@
-﻿
+
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 17
 VisualStudioVersion = 17.13.35931.197
@@ -8,6 +8,10 @@ EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "timelineprecisionpatch_v1", "src\plugins\timelineprecisionpatch\timelineprecisionpatch.vcxproj", "{2C099BF1-49A9-43D2-998B-D0B5E44DF487}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "optifilm_v1", "src\plugins\optifilm\optifilm.vcxproj", "{7C281B25-D4FB-45DC-B110-DA0A5C9FEACC}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "sfmprofiler_v1", "src\plugins\sfmprofiler\sfmprofiler.vcxproj", "{7C0BDD49-0C6F-4725-85AF-AEDC6970B6E2}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "optifilm_encoder", "src\plugins\optifilm_encoder\optifilm_encoder.vcxproj", "{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -27,6 +31,14 @@ Global
 		{7C281B25-D4FB-45DC-B110-DA0A5C9FEACC}.Debug|x86.Build.0 = Debug|Win32
 		{7C281B25-D4FB-45DC-B110-DA0A5C9FEACC}.Release|x86.ActiveCfg = Release|Win32
 		{7C281B25-D4FB-45DC-B110-DA0A5C9FEACC}.Release|x86.Build.0 = Release|Win32
+		{7C0BDD49-0C6F-4725-85AF-AEDC6970B6E2}.Debug|x86.ActiveCfg = Debug|Win32
+		{7C0BDD49-0C6F-4725-85AF-AEDC6970B6E2}.Debug|x86.Build.0 = Debug|Win32
+		{7C0BDD49-0C6F-4725-85AF-AEDC6970B6E2}.Release|x86.ActiveCfg = Release|Win32
+		{7C0BDD49-0C6F-4725-85AF-AEDC6970B6E2}.Release|x86.Build.0 = Release|Win32
+		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Debug|x86.ActiveCfg = Debug|x64
+		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Debug|x86.Build.0 = Debug|x64
+		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Release|x86.ActiveCfg = Release|x64
+		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Release|x86.Build.0 = Release|x64
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

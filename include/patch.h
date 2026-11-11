@@ -19,7 +19,13 @@ namespace Patch
 		unsigned char payload[N];
 	};
 
-	// writes 5 bytes, returns the return address
+	// writes a jump to trampoline and returns the address immediately following it.
+	// 5 bytes (relative jmp) in 32-bit builds, 12 bytes (mov rax + jmp rax) in 64-bit builds.
+#if defined(_WIN64)
+	static constexpr size_t kJumpLength = 12;
+#else
+	static constexpr size_t kJumpLength = 5;
+#endif
 	void* WriteJump( void* address, void* trampoline, int pad );
 
 	// writes arbitrary payload

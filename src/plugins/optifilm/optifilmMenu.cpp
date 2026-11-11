@@ -1,0 +1,625 @@
+#include <windows.h>
+#include <string>
+#include "plugin.h"
+#include "pythonBridge.h"
+#include "optifilmMenu.h"
+
+// ------------------ Handle the Optifilm menu (Settings, Change Log) ------------------
+// uses SFM's own python + PySide, timer keeps trying every 500ms until the menu bar exists
+// Settings edits optifilm.cfg and applies it live (Optifilm_ApplyConfig), change log reads optifilm_resources/changelog.txt
+// (new)/(updated) markers come back whenever changelog.txt changes
+
+namespace {
+
+const char* kScript = R"PY(
+import os
+
+def _of_main():
+    try:
+        from PySide import QtGui
+    except ImportError:
+        os.environ['OPTIFILM_MENU'] = 'nopyside'
+        return
+
+    CFG = r'%CFG%'
+    VERSION = '%VER%'
+    DLL = r'%DLL%'
+
+    # (key, label, description), keys not listed still show up by name at the end
+    # ('#', name, '') starts a category: a header with a line under it
+    OPTIONS = [
+        ('#', 'Viewport and frame rate', ''),
+        ('deferScreenFlush', 'Smoother frames (screen copy deferral)',
+         "Holds Qt's screen copies until just before the next viewport frame, so CPU and GPU work in parallel. "
+         "Can possibly cause the viewport to feel smoother."),
+        ('uiPlaybackCap', 'Cap UI redraws during playback',
+         "While playing back, the panels around the viewport (timeline, graph editor...) are re-drawn way more than necessary. "
+         "Limit the refreshes per second of these. (The viewport itself still runs at full speed. Needs Smoother frames on.)"),
+        ('uiPlaybackCapHz', 'UI redraws per second', ''),
+        ('elementViewerCap', 'Cap Element Viewer redraws during playback',
+         "The Element Viewer redraws every value row on every frame while playing, causes a LOT of frame loss. "
+         "If you have the Element Viewer open during playback, it now redraws at most this many times a second."),
+        ('elementViewerCapHz', 'Element Viewer redraws per second', ''),
+        ('viewportPaintDedupe', 'Skip duplicate viewport paints (~+5fps)',
+         "Drops extra viewport repaints that would only show the same rendered frame again."),
+        ('editorRepaintFix', 'Viewport repaint fix',
+         "Stops the whole viewport editor from repainting every frame just to refresh the camera button."),
+        ('skipHiddenPresent', 'Skip presents to the hidden engine window (experimental)',
+         "The viewport you see is presented by SFM's own paint. The engine also presents every frame to a window SFM keeps hidden. "
+         "This skips those, so the GPU and Windows only handle the frame you actually see."),
+        ('keepWindowDC', 'Fewer window manager calls (experimental)',
+         "Reuses one drawing context per window when copying the UI to the screen, instead of asking Windows for a new one every time. "
+         "Makes SFM less affected by other open apps. Turn off if panels ever draw in the wrong place."),
+        ('#', 'System and background apps', ''),
+        ('timerResolution1ms', 'Consistent frame pacing (1ms timers)',
+         "Asks Windows for 1ms timer precision, so SFM paces the same no matter which other apps are open."),
+        ('sfmPriority', 'SFM.exe high priority',
+         "Gives SFM priority on the GPU and CPU, and stops Windows from slowing it down when it isn't the focused window. "
+         "Helps when browsers, Steam or other animated windows are open on another monitor."),
+        ('unfocusedFullSpeed',"Full speed when SFM isn't focused",
+         "SFM's engine waits up to 50ms every frame for input while it thinks SFM is in the background. "
+         "This removes that wait, so playback keeps its speed when you click another window."),
+        ('cacheDisplayQueries', 'Cache display queries',
+         "Remembers the screen DPI and display mode for a second instead of asking Windows every frame. "
+         "Fewer calls that other open apps can slow down."),
+        ('#', 'Rigs and motion paths', ''),
+        ('reduceFKLag', 'Smooth FK posing on IK rigs',
+         "Postpones motion path rebuilds while you drag a control; the path updates once you stop. "),
+        ('attrNameCache', 'Faster attribute lookups (~+5fps)',
+         "Remembers the internal id for attribute names SFM looks up every frame (position, transform...) instead of re-hashing the name each time."),
+        ('fastExprParse', 'Faster rig expressions (~+15fps)',
+         "Speeds up the keyword checks SFM does while re-reading rig expression and flex rule formulas every frame."),
+        ('batchMotionPath', 'Fast motion path drawing',
+         "Draws the viewport motion path (the green dots) in a few batched draw calls instead of thousands."),
+        ('pathPulseLimit', 'Motion path pulse repaint cap',
+         "Limits the motion path highlight animation to the rate below instead of repainting the viewport nonstop."),
+        ('pathPulseHz', 'Pulse repaints per second', ''),
+        ('#', 'Ambient occlusion', ''),
+        ('aoHalfRes', 'Fast preview AO (temporal) (~+5-10fps)',
+         "Computes ambient occlusion at a lower resolution (see AO resolution below) and scales it up before SFM blurs it. The AO noise is averaged over "
+         "the last few frames (following the camera), so it's smooth without a static grain or shimmer. "
+         "Much faster than SFM's AO, meant for previewing, exports always use SFM's own AO. Ctrl+Alt+Shift cycles off / temporal / raw in the viewport."),
+        ('aoTemporalPercent', 'Temporal blend % (higher = less trailing on moving characters, more grain)',
+         'Decimals allowed, 0.5 to 100.'),
+        ('aoHalfResRaw', 'Fast preview AO (raw)',
+         "Same speed-up without the extra smoothing: sharper, but the AO noise stays put while things move."),
+        ('aoResolution', 'Fast preview AO resolution',
+         "Auto uses half resolution when SFM renders at 1440p or more and full resolution below that, where half looks too coarse. "
+         "Full resolution keeps SFM's AO quality and only adds the temporal smoothing (no speed-up)."),
+        ('#', 'Graph editor and timeline', ''),
+        ('smartKeyDrag', 'Faster graph editor key drag',
+         "While you drag keys, only the newest mouse position is applied.\n"
+         "This reduces the laggy feel when dragging/manipulation keys in the graph editor."),
+        ('smartKeyDrag_minMs', 'Minimum ms between drag updates', ''),
+        ('graphEditorStability', 'Graph editor stability',
+         "Guards against timeline and undo problems while editing in the graph editor."),
+        ('timelineFPSBoost', 'Faster timeline drawing (~+10-60fps)',
+         "Skips the costly timeline number centering (numbers become right-aligned) and stops lower timestrip redraws."),
+        ('#', 'Export', ''),
+        ('asyncImageExport', 'Faster PNG / JPG export (background encoding)',
+         "SFM compresses every exported PNG / JPG frame on its main thread, at 4K that's ~4s a frame while rendering it takes "
+         "a fraction of that. This hands each frame to background threads (one per CPU core) so SFM moves on to the next "
+         "frame right away. Same files as before. TGA exports aren't affected."),
+        ('externalPngEncoder', 'Use the 64-bit PNG encoder (optifilm_resources/optifilm_encoder.exe)',
+         "If optifilm_encoder.exe is there, PNG frames are compressed by it instead: a separate 64-bit program using fpng on "
+         "every CPU core, so waiting frames don't use SFM's own (32-bit) memory and exports keep up with rendering. "
+         "Without it, frames are compressed inside SFM with up to ~160MB of frames waiting."),
+        ('fastPngCompression', 'Fast PNG compression (bigger files)',
+         "Uses the fastest PNG compression: faster to write, files are bigger. Image quality is "
+         "the same, PNG is lossless either way."),
+        ('#', 'Camera', ''),
+        ('cameraMouseFix', 'Camera uses mouse raw input',
+         "Uses the raw mouse movement for orbit / fly / look, so if your mouse is set to a high polling rate it won't make the camera jump."),
+        ('cameraFovSync', 'Camera FOV in sync with movement',
+         "During playback and scrubbing SFM renders each frame with the camera's FOV from the frame before, "
+         "so moving and zooming the camera at the same time stutters. This brings the FOV up to date before the frame is drawn."),
+        ('#', 'Stability and misc', ''),
+        ('memclear', 'Free memory after model viewer closure',
+         "Unloads unused materials when the model viewer is closed."),
+        ('stopMDLCrash', 'Prevent model loader menu crashes',
+         "Shows a warning instead of crashing when a model's animation evaluation faults."),
+        ('skipResMsg', 'Skip the resolution message', 'Skips the resolution warning when SFM is set to a higher resolution than yor display. Applies on restart.'),
+        ('f6AllToggle', 'F6 turns all options off / on',
+         "Press F6 in SFM to turn every Optifilm option off, press again to turn them all on. Handy for comparing fps. "
+         "Doesn't change your saved settings, changing any setting or restarting puts them back."),
+        ('#', 'Debug', ''),
+        ('warnOverlay', 'Crash warning on the model picker',
+         "Shows a red \"This MDL will crash SFM if loaded!\" note next to Open on the model picker "
+         "(with Prevent model loader menu crashes on)."),
+        ('avgFpsCounter', 'Avg FPS counter',
+         "The Avg FPS label in the status bar. Off = it's hidden and stops updating."),
+    ]
+    # number settings, always a number box (a value of 0/1 would otherwise look like a checkbox)
+    NUMBERS = {'smartKeyDrag_minMs', 'pathPulseHz', 'uiPlaybackCapHz', 'aoTemporalPercent', 'elementViewerCapHz'}
+    # number settings that take decimals: (min, max, step)
+    DECIMALS = {'aoTemporalPercent': (1.0, 100.0, 1.0)}
+    # options shown as a dropdown, the value saved is the index
+    CHOICES = {'aoResolution': ['Auto', 'Half', 'Full']}
+    # only one of each pair can be on, checking one unchecks the other
+    EXCLUSIVE = [('aoHalfRes', 'aoHalfResRaw')]
+    # Settings window text size in px (SFM's default is 11)
+    SETTINGS_FONT_PX = 14.5
+    SUBS = {
+        'uiPlaybackCapHz': 'uiPlaybackCap',
+        'aoTemporalPercent': 'aoHalfRes',
+        'smartKeyDrag_minMs': 'smartKeyDrag',
+        'pathPulseHz': 'pathPulseLimit',
+        'elementViewerCapHz': 'elementViewerCap',
+    }
+
+    # workshop/addons/optifilm_resources/changelog.txt
+    #   [new] / [old]   sections, one line per bullet, **text** = bold
+    #   indented line   sub bullet
+    #   empty line      gap
+    #   fontsize=13     text size in px (default 11)
+    LOG_FILE = os.path.join(os.path.dirname(os.path.dirname(CFG)), 'optifilm_resources', 'changelog.txt')
+
+    def read_changelog():
+        try:
+            return open(LOG_FILE).read()
+        except IOError:
+            return None
+
+    # returns (html, font size)
+    def changelog_html(raw):
+        import cgi, re
+        size = 11
+        if raw is None:
+            return ('<p>No change log found.<br>Expected it at:<br><code>%s</code></p>' % cgi.escape(LOG_FILE), size)
+        # each section = list of [entry, [sub entries]], None = gap
+        sections = {'new': [], 'old': []}
+        current_section = 'new'
+        for raw_line in raw.splitlines():
+            line = raw_line.strip()
+            if not line:
+                items = sections[current_section]
+                if items and items[-1] is not None:
+                    items.append(None)
+                continue
+            if line.lower().replace(' ', '').startswith('fontsize='):
+                try:
+                    size = max(6, min(48, int(line.split('=', 1)[1].strip())))
+                except ValueError:
+                    pass
+                continue
+            if line.lower() in ('[new]', '[old]'):
+                current_section = line.lower()[1:-1]
+                continue
+            if line.startswith('- '):
+                line = line[2:]
+            text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', cgi.escape(line))
+            items = sections[current_section]
+            if raw_line[:1] in (' ', '\t') and items and items[-1] is not None:
+                items[-1][1].append(text)  # indented: under the entry above
+            else:
+                items.append([text, []])
+
+        def block(title, items):
+            while items and items[-1] is None:
+                items.pop()  # trailing empty lines
+            if not items:
+                return '<h3>%s</h3><p><i>Nothing listed.</i></p>' % title
+            # one list, entry after a gap gets a line of space above it (separate lists made the gap way too big)
+            html, gap = '', False
+            for item in items:
+                if item is None:
+                    gap = True
+                    continue
+                text, subs = item
+                nested = '<ul>%s</ul>' % ''.join('<li>%s</li>' % s for s in subs) if subs else ''
+                style = ' style="margin-top:%dpx"' % size if gap else ''
+                html += '<li%s>%s%s</li>' % (style, text, nested)
+                gap = False
+            return '<h3>%s</h3><ul>%s</ul>' % (title, html)
+        return (block('New updates for this version', sections['new']) + block('Old changes', sections['old']), size)
+
+    def read_cfg():
+        vals = {}
+        try:
+            for line in open(CFG):
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    k, v = line.split('=', 1)
+                    vals[k] = v
+        except IOError:
+            pass
+        return vals
+
+    def write_cfg(new):
+        try:
+            lines = open(CFG).read().splitlines()
+        except IOError:
+            lines = []
+        done = set()
+        out = []
+        for line in lines:
+            k = line.split('=', 1)[0].strip()
+            if '=' in line and not line.lstrip().startswith('#') and k in new:
+                out.append('%s=%s' % (k, new[k]))
+                done.add(k)
+            else:
+                out.append(line)
+        for k in sorted(new):
+            if k not in done:
+                out.append('%s=%s' % (k, new[k]))
+        f = open(CFG, 'w')
+        f.write('\n'.join(out) + '\n')
+        f.close()
+
+)PY" R"PY(
+    class Settings(QtGui.QDialog):
+        def __init__(self, parent):
+            QtGui.QDialog.__init__(self, parent)
+            self.setWindowTitle('Optifilm Settings')
+            self.resize(700, 680)
+            # stylesheet, not setFont, SFM's own stylesheet would win over a font
+            # setting names bold: the checkboxes + the labels in front of number boxes / dropdowns
+            self.setStyleSheet('QWidget { font-size: %dpx; } QCheckBox, QLabel#optName { font-weight: bold; }'
+                               ' QLabel#optHeader { font-weight: bold; font-size: %dpx; color: #9ec3e6; padding: 2px 0 4px 0; }'
+                               % (SETTINGS_FONT_PX, SETTINGS_FONT_PX + 4))
+
+            def name_label(text):
+                l = QtGui.QLabel(text)
+                l.setObjectName('optName')
+                return l
+            lay = QtGui.QVBoxLayout(self)
+            lay.addWidget(QtGui.QLabel('Changes apply right away. Cancel puts back what you had when this opened.'))
+            scroll = QtGui.QScrollArea()
+            scroll.setWidgetResizable(True)
+            inner = QtGui.QWidget()
+            col = QtGui.QVBoxLayout(inner)
+            vals = read_cfg()
+            # show whats actually running (F6 / Ctrl+Alt+Shift flip things without touching the cfg)
+            try:
+                import ctypes
+                live = ctypes.CDLL(DLL).Optifilm_GetOption
+                live.restype = ctypes.c_int
+                for k in vals:
+                    v = live(k)
+                    if v >= 0:
+                        vals[k] = str(v)
+            except Exception:
+                pass
+            known = [o[0] for o in OPTIONS]
+            unknown = [(k, k, '') for k in sorted(vals) if k not in known and not k.endswith('_deprecated')]
+            rows = list(OPTIONS) + ([('#', 'Other', '')] + unknown if unknown else [])
+            self.edits = {}
+            first_header = True
+            for key, label, desc in rows:
+                if key == '#':
+                    # category: a line, then the name
+                    if not first_header:
+                        col.addSpacing(10)
+                    first_header = False
+                    line = QtGui.QFrame()
+                    line.setFrameShape(QtGui.QFrame.HLine)
+                    line.setFrameShadow(QtGui.QFrame.Sunken)
+                    col.addWidget(line)
+                    head = QtGui.QLabel(label)
+                    head.setObjectName('optHeader')
+                    col.addWidget(head)
+                    continue
+                if key not in vals:
+                    continue  # not in this build's config
+                v = vals[key]
+                box = QtGui.QWidget()
+                bl = QtGui.QVBoxLayout(box)
+                bl.setContentsMargins(28 if key in SUBS else 0, 4, 0, 4)
+                bl.setSpacing(1)
+                if key in CHOICES:
+                    row = QtGui.QHBoxLayout()
+                    row.addWidget(name_label(label))
+                    w = QtGui.QComboBox()
+                    w.addItems(CHOICES[key])
+                    try:
+                        w.setCurrentIndex(max(0, min(int(v), len(CHOICES[key]) - 1)))
+                    except ValueError:
+                        pass
+                    row.addWidget(w)
+                    row.addStretch(1)
+                    bl.addLayout(row)
+                elif v in ('0', '1') and key not in NUMBERS:
+                    w = QtGui.QCheckBox(label)
+                    w.setChecked(v == '1')
+                    bl.addWidget(w)
+                else:
+                    row = QtGui.QHBoxLayout()
+                    row.addWidget(name_label(label))
+                    if key in DECIMALS:
+                        lo, hi, step = DECIMALS[key]
+                        w = QtGui.QDoubleSpinBox()
+                        w.setDecimals(1)
+                        w.setRange(lo, hi)
+                        w.setSingleStep(step)
+                    else:
+                        w = QtGui.QSpinBox()
+                        w.setRange(1, 1000)
+                    try:
+                        w.setValue(float(v) if key in DECIMALS else int(float(v)))
+                    except ValueError:
+                        pass
+                    row.addWidget(w)
+                    row.addStretch(1)
+                    bl.addLayout(row)
+                if desc:
+                    d = QtGui.QLabel(desc)
+                    d.setWordWrap(True)
+                    d.setStyleSheet('color: gray;')
+                    d.setContentsMargins(20, 0, 0, 0)
+                    bl.addWidget(d)
+                col.addWidget(box)
+                self.edits[key] = (w, box)
+            col.addStretch(1)
+            scroll.setWidget(inner)
+            lay.addWidget(scroll)
+            for sub, parent_key in SUBS.items():
+                if sub in self.edits and parent_key in self.edits:
+                    pw = self.edits[parent_key][0]
+                    sb = self.edits[sub][1]
+                    sb.setEnabled(pw.isChecked())
+                    pw.toggled.connect(sb.setEnabled)
+            for a_key, b_key in EXCLUSIVE:
+                if a_key in self.edits and b_key in self.edits:
+                    wa = self.edits[a_key][0]
+                    wb = self.edits[b_key][0]
+                    wa.toggled.connect(lambda on, w=wb: on and w.setChecked(False))
+                    wb.toggled.connect(lambda on, w=wa: on and w.setChecked(False))
+            # every change is written + applied right away, Cancel goes back to how it was when this opened
+            self.original = self.values()
+            self.warned = False
+            for key, (w, box) in self.edits.items():
+                if isinstance(w, QtGui.QCheckBox):
+                    w.toggled.connect(lambda *a: self.apply(self.values()))
+                elif isinstance(w, QtGui.QComboBox):
+                    w.currentIndexChanged.connect(lambda *a: self.apply(self.values()))
+                else:
+                    w.valueChanged.connect(lambda *a: self.apply(self.values()))
+            # Close has to be an accept button, Qt's standard Close is a reject one and would fire revert too
+            buttons = QtGui.QDialogButtonBox()
+            buttons.addButton('Close', QtGui.QDialogButtonBox.AcceptRole)
+            buttons.addButton(QtGui.QDialogButtonBox.Cancel)
+            buttons.accepted.connect(self.accept)
+            buttons.rejected.connect(self.revert)
+            lay.addWidget(buttons)
+
+        def values(self):
+            new = {}
+            for key, (w, box) in self.edits.items():
+                if isinstance(w, QtGui.QCheckBox):
+                    new[key] = '1' if w.isChecked() else '0'
+                elif isinstance(w, QtGui.QComboBox):
+                    new[key] = str(w.currentIndex())
+                else:
+                    new[key] = str(w.value())
+            return new
+
+        def apply(self, new):
+            try:
+                write_cfg(new)
+            except IOError as e:
+                if not self.warned:
+                    self.warned = True
+                    QtGui.QMessageBox.warning(self, 'Optifilm', 'Could not save %s:\n%s' % (CFG, e))
+                return
+            # tell optifilm to reread the cfg, falls back to a restart if that fails
+            try:
+                import ctypes
+                ctypes.CDLL(DLL).Optifilm_ApplyConfig()
+            except Exception:
+                if not self.warned:
+                    self.warned = True
+                    QtGui.QMessageBox.information(self, 'Optifilm', 'Saved. Restart SFM to apply the changes.')
+
+        def revert(self):
+            self.apply(self.original)
+            self.close()
+
+    class ChangeLog(QtGui.QDialog):
+        def __init__(self, parent):
+            QtGui.QDialog.__init__(self, parent)
+            self.setWindowTitle('Optifilm Change Log' + (' (%s)' % VERSION if VERSION else ''))
+            self.resize(600, 520)
+            lay = QtGui.QVBoxLayout(self)
+            text = QtGui.QTextBrowser()  # one scrollable box; the file is read each time it opens
+            html, size = changelog_html(read_changelog())
+            text.setStyleSheet('QTextBrowser { font-size: %dpx; }' % size)  # over SFM's 11px default
+            text.setHtml(html)
+            lay.addWidget(text)
+            buttons = QtGui.QDialogButtonBox(QtGui.QDialogButtonBox.Close)
+            buttons.rejected.connect(self.reject)
+            lay.addWidget(buttons)
+
+    def plain(text):
+        return text.replace('&', '')
+
+    # find SFM's menu bar (the one with Help)
+    bar = None
+    window = None
+    for top in QtGui.QApplication.topLevelWidgets():
+        for mb in top.findChildren(QtGui.QMenuBar):
+            if any(plain(a.text()) == 'Help' for a in mb.actions()):
+                bar = mb
+                break
+        if bar is not None:
+            # use this as the dialog parent, bar.window() comes back as a QObject and QDialog wont take it
+            window = top if isinstance(top, QtGui.QWidget) else None
+            break
+    if bar is None:
+        return  # main window not up yet: try again later
+
+    # Avg FPS label in front of the status bar's "[ Mem:", reads playbackFps.cpp every 250ms
+    # goes in as the status bar's first permanent widget so SFM's own labels are never touched
+    # False = status bar not up yet, try again later, any error = skip it for good so it cant spam
+    def add_avg_fps(top):
+        import __main__
+        if getattr(__main__, '_optifilm_avgfps', None) is not None:
+            return True
+        try:
+            sbs = [s for s in top.findChildren(QtGui.QStatusBar)
+                   if s.metaObject().className() == 'CQTabbedMainStatusBar']
+            if not sbs:
+                return False
+            import ctypes
+            from PySide import QtCore
+            dll = ctypes.CDLL(DLL)
+            get = dll.Optifilm_GetAvgFps
+            get.restype = ctypes.c_double
+            opt = dll.Optifilm_GetOption
+            opt.argtypes = [ctypes.c_char_p]
+            avg = QtGui.QLabel('Avg FPS: --')
+            avg.setFixedWidth(avg.fontMetrics().width('Avg FPS: 0000.0') + 8)
+            sbs[0].insertPermanentWidget(0, avg)
+            # avgFpsCounter off (debug setting) = label hidden, nothing repaints
+            def tick():
+                if opt('avgFpsCounter') == 0:
+                    if avg.isVisible():
+                        avg.hide()
+                    return
+                if not avg.isVisible():
+                    avg.show()
+                v = get()
+                avg.setText('Avg FPS: %.1f' % v if v >= 0 else 'Avg FPS: --')
+            timer = QtCore.QTimer(avg)
+            timer.timeout.connect(tick)
+            timer.start(250)
+            __main__._optifilm_avgfps = (avg, timer, tick)  # keep the Python objects alive
+        except Exception as e:
+            __main__._optifilm_avgfps = False
+            print('Optifilm: Avg FPS counter not added (%s)' % e)
+        return True
+
+    if not add_avg_fps(window if window is not None else top):
+        return
+    if any(plain(a.text()).startswith('Optifilm') for a in bar.actions()):
+        os.environ['OPTIFILM_MENU'] = '1'
+        return
+
+    # (new) clears when the menu is opened, (updated) when the change log is opened
+    # saves a hash of changelog.txt per marker, new file = markers come back
+    import hashlib
+    seen_file = os.path.join(os.path.dirname(CFG), 'optifilm_seen.txt')
+    raw_log = read_changelog()
+    try:
+        seen = (open(seen_file).read().split() + ['', ''])[:2]
+    except IOError:
+        seen = ['', '']
+    current = hashlib.md5(raw_log).hexdigest() if raw_log else seen[0]
+    if not raw_log:
+        seen = [current, current]
+
+    def mark(which):
+        seen[which] = current
+        try:
+            f = open(seen_file, 'w')
+            f.write('\n'.join(seen) + '\n')
+            f.close()
+        except IOError:
+            pass
+
+    menu = QtGui.QMenu('Optifilm (new changes)' if seen[0] != current else 'Optifilm', bar)
+    settings = menu.addAction('Settings...')
+    # not modal so SFM stays usable, owned by SFM's window so it stays on top of it, one at a time
+    def open_settings():
+        import __main__
+        from PySide import QtCore
+        d = getattr(__main__, '_optifilm_settings_dlg', None)
+        try:
+            if d is not None and d.isVisible():
+                d.raise_()
+                d.activateWindow()
+                return
+        except RuntimeError:
+            pass  # closed and deleted
+        d = Settings(window)
+        d.setModal(False)
+        d.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        __main__._optifilm_settings_dlg = d
+        d.show()
+    settings.triggered.connect(open_settings)
+    log = menu.addAction('Change Log (updated)' if seen[1] != current else 'Change Log')
+
+    def open_log():
+        if seen[1] != current:
+            log.setText('Change Log')
+            mark(1)
+        ChangeLog(window).exec_()
+    log.triggered.connect(open_log)
+
+    def open_menu():
+        if seen[0] != current:
+            menu.setTitle('Optifilm')
+            mark(0)
+    menu.aboutToShow.connect(open_menu)
+    bar.addMenu(menu)  # after Help, the last menu
+
+    import __main__
+    __main__._optifilm_menu = menu  # keep the Python objects alive
+    os.environ['OPTIFILM_MENU'] = '1'
+
+_of_main()
+)PY";
+
+std::string g_code;
+int         g_tries = 0;
+
+void Replace(std::string& s, const std::string& what, const std::string& with)
+{
+    for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + with.size()))
+        s.replace(p, what.size(), with);
+}
+
+void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD)
+{
+    ++g_tries;
+    RunPythonString(g_code.c_str());
+    char state[16] = {};
+    GetEnvironmentVariableA("OPTIFILM_MENU", state, sizeof(state));
+    if (strcmp(state, "1") == 0)
+    {
+        KillTimer(nullptr, id);
+        LOG("Optifilm menu added\n");
+    }
+    else if (strcmp(state, "nopyside") == 0 || g_tries >= 240)
+    {
+        KillTimer(nullptr, id);
+        LOG("Optifilm menu not added (%s)\n", state[0] ? "PySide not available" : "SFM's menu bar not found");
+    }
+}
+
+// full path of optifilm_v1e.dll
+std::string DllPath()
+{
+    HMODULE self = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&DllPath), &self);
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(self, path, MAX_PATH);
+    return path;
+}
+
+// get "v1e" from optifilm_v1e.dll
+std::string Version()
+{
+    std::string name = DllPath();
+    name             = name.substr(name.find_last_of("\\/") + 1);
+    const size_t us = name.find('_'), dot = name.rfind('.');
+    return us != std::string::npos && dot != std::string::npos && dot > us ? name.substr(us + 1, dot - us - 1) : "";
+}
+
+} // namespace
+
+bool InstallOptifilmMenu(const std::string& configPath)
+{
+    std::string cfg = configPath;
+    for (char& c : cfg)
+        if (c == '\\')
+            c = '/';
+    g_code = kScript;
+    Replace(g_code, "%CFG%", cfg);
+    Replace(g_code, "%VER%", Version());
+    Replace(g_code, "%DLL%", DllPath());
+    SetEnvironmentVariableA("OPTIFILM_MENU", nullptr);
+    // thread timer, SFM's main thread message pump runs it
+    return SetTimer(nullptr, 0, 500, OnTimer) != 0;
+}
+// -----------------------------------------------------------------------------

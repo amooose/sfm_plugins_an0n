@@ -1,21 +1,15 @@
 #pragma once
 #include <windows.h>
 
+// red "will crash" note on SFM's MDL picker while the previewed model's animation faults (stopMDLCrash caught it)
 class WarnOverlay
 {
 public:
     static WarnOverlay& Get();
 
-    void Start(); 
-    void NotifyFault();
+    void Start();       // main thread, from Load
+    void NotifyFault(); // any thread, every caught fault
 
 private:
     WarnOverlay() = default;
-    HANDLE m_wake = nullptr;
-    static DWORD WINAPI ThreadProc(LPVOID self);
-    static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
-    void Run();
-
-    volatile ULONGLONG m_lastFaultTick = 0;
-    volatile LONG      m_started = 0;
 };

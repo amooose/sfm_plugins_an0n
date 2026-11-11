@@ -1,8 +1,56 @@
 #include "WarnOverlay.h"
+#include "liveOptions.h"
+#include "pythonBridge.h"
 
+// ------------------ Handle the MDL picker crash warning (warnOverlay) ------------------
+// a QLabel inside SFM's own "Select .MDL File" dialog, next to Open/Cancel, so it moves + closes with the dialog
+// a 100ms main thread timer shows it while faults keep coming and hides it 250ms after they stop,
+// python only runs when it flips, not every fault
 
-static const wchar_t* kWarnText = L".MDL will crash if loaded!";
 extern volatile ULONG g_lastFaultTick;
+
+namespace {
+
+const char* kShow = R"PY(
+def _of_mdl_warn():
+    from PySide import QtGui
+    for d in QtGui.QApplication.topLevelWidgets():
+        if d.isVisible() and d.windowTitle().lower().startswith('select .mdl'):
+            l = d.findChild(QtGui.QLabel, 'optifilmMdlWarn')
+            if l is None:
+                l = QtGui.QLabel('This MDL will crash SFM if loaded!', d)
+                l.setObjectName('optifilmMdlWarn')
+                l.setStyleSheet('color: #ff5050; font-weight: bold;')
+            l.adjustSize()
+            l.move(16, d.height() - l.height() - 24)
+            l.show()
+            l.raise_()
+_of_mdl_warn()
+)PY";
+
+const char* kHide = R"PY(
+def _of_mdl_warn():
+    from PySide import QtGui
+    for d in QtGui.QApplication.topLevelWidgets():
+        l = d.findChild(QtGui.QLabel, 'optifilmMdlWarn')
+        if l is not None:
+            l.hide()
+_of_mdl_warn()
+)PY";
+
+bool g_shown = false;
+
+void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD)
+{
+    const bool want = Opt::warnOverlay && g_lastFaultTick && GetTickCount() - g_lastFaultTick < 250;
+    if (want == g_shown)
+        return;
+    g_shown = want;
+    RunPythonString(want ? kShow : kHide);
+}
+
+} // namespace
+
 WarnOverlay& WarnOverlay::Get()
 {
     static WarnOverlay s_instance;
@@ -11,104 +59,16 @@ WarnOverlay& WarnOverlay::Get()
 
 void WarnOverlay::Start()
 {
-    if (InterlockedExchange(&m_started, 1) != 0)
+    static bool started = false;
+    if (started)
         return;
-    m_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr); // auto-reset
-    CreateThread(nullptr, 0, &WarnOverlay::ThreadProc, this, 0, nullptr);
+    started = true;
+    InitPythonBridge();
+    SetTimer(nullptr, 0, 100, &Tick); // thread timer, SFM's main thread message pump runs it (dialogs included)
 }
 
 void WarnOverlay::NotifyFault()
 {
     g_lastFaultTick = GetTickCount();
-    if (m_wake) SetEvent(m_wake);   // wake the idle thread
 }
-
-DWORD WINAPI WarnOverlay::ThreadProc(LPVOID self)
-{
-    static_cast<WarnOverlay*>(self)->Run();
-    return 0;
-}
-
-LRESULT CALLBACK WarnOverlay::WndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-    if (msg == WM_PAINT)
-    {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hWnd, &ps);
-        RECT rc; GetClientRect(hWnd, &rc);
-        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH)); // black = keyed out
-        SetBkMode(hdc, TRANSPARENT);
-        SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
-
-        SetTextColor(hdc, RGB(20, 20, 20)); // outline (not pure black, so it shows)
-        for (int dx = -1; dx <= 1; ++dx)
-            for (int dy = -1; dy <= 1; ++dy)
-            {
-                RECT o = rc; OffsetRect(&o, dx, dy);
-                DrawTextW(hdc, kWarnText, -1, &o, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-        SetTextColor(hdc, RGB(255, 50, 50));
-        DrawTextW(hdc, kWarnText, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        EndPaint(hWnd, &ps);
-        return 0;
-    }
-    return DefWindowProcW(hWnd, msg, wp, lp);
-}
-void WarnOverlay::Run()
-{
-    WNDCLASSW wc = {};
-    wc.lpfnWndProc = &WarnOverlay::WndProc;
-    wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"SFMWarnOverlay";
-    RegisterClassW(&wc);
-
-    const int W = 280, H = 22;
-    HWND hWnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        wc.lpszClassName, L"", WS_POPUP,
-        0, 0, W, H, nullptr, nullptr, wc.hInstance, nullptr);
-
-    SetLayeredWindowAttributes(hWnd, RGB(0, 0, 0), 0, LWA_COLORKEY);
-    bool visible = false;
-    for (;;)
-    {
-        // wait for wake message so we arent constantly running
-        WaitForSingleObject(m_wake, INFINITE);
-
-        while ((GetTickCount() - g_lastFaultTick) < 100)
-        {
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
-                DispatchMessageW(&msg);
-
-            HWND hDlg = FindWindowW(nullptr, L"Select .MDL File");
-            HWND fg = GetForegroundWindow();
-            bool dlgActive = hDlg && (fg == hDlg || GetAncestor(fg, GA_ROOTOWNER) == hDlg);
-
-            if (hDlg && dlgActive)
-            {
-                RECT rc; GetWindowRect(hDlg, &rc);
-                int dlgW = rc.right - rc.left;
-                int x = rc.left + dlgW / 2 + (dlgW / 2 - (dlgW/6)) / 2;
-                int dlgH = rc.bottom - rc.top;
-                int y = rc.top + dlgH / 4;
-                SetWindowPos(hWnd, HWND_TOPMOST, x, y, 0, 0,
-                    SWP_NOSIZE | SWP_NOACTIVATE | (visible ? 0 : SWP_SHOWWINDOW));
-                visible = true;
-            }
-            else if (visible)
-            {
-                ShowWindow(hWnd, SW_HIDE); 
-                visible = false;
-            }
-            Sleep(16);
-        }
-
-        if (visible)
-        {
-            ShowWindow(hWnd, SW_HIDE);
-            visible = false;
-        }
-    }
-}
+// -----------------------------------------------------------------------------
