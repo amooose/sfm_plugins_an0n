@@ -10,6 +10,7 @@ shadersrc/shaders
 *.idb
 *.lib
 *.pdB
+*.md
 temp
 /src/lib/PluginLoadInfo.cpp
 /DustTest
