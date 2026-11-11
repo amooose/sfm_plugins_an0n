@@ -13,3 +13,5 @@ shadersrc/shaders
 temp
 /src/lib/PluginLoadInfo.cpp
 /DustTest
+/src/plugins/sfmprofiler/sfmprofiler.vcxproj
+/src/plugins/sfmprofiler/sfmprofiler.vcxproj.filters
