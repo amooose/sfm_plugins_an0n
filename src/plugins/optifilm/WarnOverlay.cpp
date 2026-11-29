@@ -9,9 +9,7 @@
 
 extern volatile ULONG g_lastFaultTick;
 
-namespace {
-
-const char* kShow = R"PY(
+static const char* kShow = R"PY(
 def _of_mdl_warn():
     from PySide import QtGui
     for d in QtGui.QApplication.topLevelWidgets():
@@ -28,7 +26,7 @@ def _of_mdl_warn():
 _of_mdl_warn()
 )PY";
 
-const char* kHide = R"PY(
+static const char* kHide = R"PY(
 def _of_mdl_warn():
     from PySide import QtGui
     for d in QtGui.QApplication.topLevelWidgets():
@@ -38,9 +36,9 @@ def _of_mdl_warn():
 _of_mdl_warn()
 )PY";
 
-bool g_shown = false;
+static bool g_shown = false;
 
-void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD)
+static void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD)
 {
     const bool want = Opt::warnOverlay && g_lastFaultTick && GetTickCount() - g_lastFaultTick < 250;
     if (want == g_shown)
@@ -48,8 +46,6 @@ void CALLBACK Tick(HWND, UINT, UINT_PTR, DWORD)
     g_shown = want;
     RunPythonString(want ? kShow : kHide);
 }
-
-} // namespace
 
 WarnOverlay& WarnOverlay::Get()
 {

@@ -6,11 +6,9 @@
 // ------------------ SFM's real D3D9 device ------------------
 // shaderapidx9 stores the device it creates in a global right after CreateDevice (sub_1002A7C0 -> [sub_1000DF50()])
 
-namespace {
-
 constexpr uintptr_t kDevicePtrRva = 0x180AA8; // shaderapidx9 g_pD3DDevice
 
-bool Readable(const void* p, size_t n)
+static bool Readable(const void* p, size_t n)
 {
     MEMORY_BASIC_INFORMATION mbi{};
     if (reinterpret_cast<uintptr_t>(p) < 0x10000 || !VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
@@ -19,7 +17,7 @@ bool Readable(const void* p, size_t n)
     return reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize - reinterpret_cast<uintptr_t>(p) >= n;
 }
 
-DWORD WINAPI WaitForDevice(void* param)
+static DWORD WINAPI WaitForDevice(void* param)
 {
     auto cb = reinterpret_cast<void (*)(IDirect3DDevice9*)>(param);
     for (int i = 0; i < 1200; ++i) // give up after 2 minutes
@@ -34,8 +32,6 @@ DWORD WINAPI WaitForDevice(void* param)
     LOG("SFM D3D9 device never showed up, D3D hooks not installed\n");
     return 0;
 }
-
-} // namespace
 
 IDirect3DDevice9* GetSfmDevice()
 {

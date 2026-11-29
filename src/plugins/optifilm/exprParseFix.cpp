@@ -15,21 +15,19 @@
 
 extern uintptr_t ifm_base;
 
-namespace {
-
 constexpr uintptr_t kStristrPrefix = 0x9752F0; // V_stristr_prefix, cdecl char* (str, prefix)
 
 using fnPrefix = char*(__cdecl*)(char* str, const char* prefix);
-fnPrefix       oPrefix = nullptr;
-TrampolineHook g_hook;
+static fnPrefix oPrefix = nullptr;
+static TrampolineHook g_hook;
 
-inline char Lower(char c)
+static inline char Lower(char c)
 {
     return (c >= 'A' && c <= 'Z') ? char(c + 32) : c;
 }
 
 // str starts with prefix (any case) -> pointer just past it, else nullptr
-char* __cdecl hkPrefix(char* str, const char* prefix)
+static char* __cdecl hkPrefix(char* str, const char* prefix)
 {
     if (!Opt::fastExprParse)
         return oPrefix(str, prefix);
@@ -38,8 +36,6 @@ char* __cdecl hkPrefix(char* str, const char* prefix)
             return nullptr;
     return str;
 }
-
-} // namespace
 
 bool InstallExprParseFix()
 {

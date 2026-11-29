@@ -25,14 +25,12 @@
 // blur + composite run like normal, anything unexpected falls back to SFM's own full res draw
 // aoResolution: 0 auto (half from 2400px wide up, too coarse below that), 1 half, 2 full (temporal only, for quality)
 
-namespace {
+static SafetyHookInline g_drawHook, g_resetHook;
 
-SafetyHookInline g_drawHook, g_resetHook;
-
-bool g_toggleWasDown = false, g_failLogged = false;
+static bool g_toggleWasDown = false, g_failLogged = false;
 
 // SFM's AO pixel shader defines c27 = (0.5, -0.5, 1e7, 0.618)
-bool IsAOShader(const std::vector<DWORD>& code)
+static bool IsAOShader(const std::vector<DWORD>& code)
 {
     static const DWORD kSig[4] = {0x3F000000, 0xBF000000, 0x4B189680, 0x3F1E353F};
     for (size_t i = 0; i + 4 <= code.size(); ++i)
@@ -41,14 +39,14 @@ bool IsAOShader(const std::vector<DWORD>& code)
     return false;
 }
 
-std::map<IDirect3DPixelShader9*, bool> g_isAO;
+static std::map<IDirect3DPixelShader9*, bool> g_isAO;
 
-bool IsAO(IDirect3DPixelShader9* ps)
+static bool IsAO(IDirect3DPixelShader9* ps)
 {
     auto it = g_isAO.find(ps);
     if (it != g_isAO.end())
         return it->second;
-    bool is   = false;
+    bool is = false;
     UINT size = 0;
     if (SUCCEEDED(ps->GetFunction(nullptr, &size)) && size >= 8)
     {
@@ -60,15 +58,15 @@ bool IsAO(IDirect3DPixelShader9* ps)
     return g_isAO[ps] = is;
 }
 
-IDirect3DTexture9* g_half    = nullptr; // SFM's AO drawn at half res
-IDirect3DTexture9* g_blur    = nullptr; // final half res result, SFM's format so StretchRect can copy it up
-IDirect3DTexture9* g_hist[2] = {};      // temporal history ping pong, x = AO, y = depth (16 bit float)
-UINT               g_halfW = 0, g_halfH = 0;
-D3DFORMAT          g_halfFormat = D3DFMT_UNKNOWN;
-bool               g_stretchFailed = false;
-bool               g_histValid     = false; // history textures hold a real frame
+static IDirect3DTexture9* g_half = nullptr; // SFM's AO drawn at half res
+static IDirect3DTexture9* g_blur = nullptr; // final half res result, SFM's format so StretchRect can copy it up
+static IDirect3DTexture9* g_hist[2] = {}; // temporal history ping pong, x = AO, y = depth (16 bit float)
+static UINT g_halfW = 0, g_halfH = 0;
+static D3DFORMAT g_halfFormat = D3DFMT_UNKNOWN;
+static bool g_stretchFailed = false;
+static bool g_histValid = false; // history textures hold a real frame
 
-void ReleaseHalf()
+static void ReleaseHalf()
 {
     for (IDirect3DTexture9** t : {&g_half, &g_blur, &g_hist[0], &g_hist[1]})
     {
@@ -80,7 +78,7 @@ void ReleaseHalf()
     g_histValid = false;
 }
 
-bool EnsureHalf(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt)
+static bool EnsureHalf(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt)
 {
     if (g_half && g_halfW == w && g_halfH == h && g_halfFormat == fmt)
         return true;
@@ -107,14 +105,15 @@ bool EnsureHalf(IDirect3DDevice9* dev, UINT w, UINT h, D3DFORMAT fmt)
 // character gets cut right away (the old 3x3 point range was mostly noise, way too wide)
 // depth check tolerance follows ddx/ddy of depth (free, the gpu has it): flat camera facing surfaces reject
 // small shifts, slanted ones/edges get slack so camera moves dont throw history away
-// blend = Opt::aoTemporalPercent per frame (not below 0.5%, the 16 bit history cant hold smaller steps), but where the history is way off from whats under the pixel now
+// blend = Opt::aoTemporalPercent per frame (not below 0.5%, the 16 bit history cant hold smaller steps),
+// but where the history is way off from whats under the pixel now
 // (outside the block means' spread, still areas sit inside it) it ramps up to 50% so moving stuff
 // lets go of old AO faster without bringing the shimmer back on still surfaces
 // a light 3x3 tent runs after to soften whats left
-const char* kVS = "float4 main(float4 p : POSITION) : POSITION { return p; }";
+static const char* kVS = "float4 main(float4 p : POSITION) : POSITION { return p; }";
 
 // c200 = (1/halfW, 1/halfH, depth falloff, 0), c201 = nd uv per half pixel, c202 = viewport in half pixels (clamp)
-const char* kBlurPS =
+static const char* kBlurPS =
     "sampler2D nd : register(s0); sampler2D ao : register(s1);"
     "float4 c200 : register(c200); float4 c201 : register(c201); float4 c202 : register(c202);"
     "float4 main(float2 p : VPOS) : COLOR {"
@@ -133,7 +132,7 @@ const char* kBlurPS =
 // c203 = (SFM's ndc->uv offset, uv -> history uv scale), c204-207 = inverse view-projection rows
 // c208 = eye, c209 = eye dir, c210-213 = last frame's view-projection rows, c214 = last eye, c215 = last eye dir
 // c216 = last ndc->uv offset, c217 = viewport in history uv
-const char* kTemporalPS =
+static const char* kTemporalPS =
     "sampler2D nd : register(s0); sampler2D cur : register(s1); sampler2D hist : register(s2);"
     "sampler2D curL : register(s3);"
     "float4 c200 : register(c200); float4 c201 : register(c201); float4 c202 : register(c202);"
@@ -174,7 +173,7 @@ const char* kTemporalPS =
 using fnD3DCompile = HRESULT(WINAPI*)(const void*, SIZE_T, const char*, const void*, void*, const char*, const char*,
                                       UINT, UINT, ID3DBlob**, ID3DBlob**);
 
-bool Compile(const char* src, const char* target, std::vector<DWORD>& out)
+static bool Compile(const char* src, const char* target, std::vector<DWORD>& out)
 {
     static fnD3DCompile compile = [] {
         HMODULE m = LoadLibraryA("d3dcompiler_47.dll");
@@ -197,17 +196,18 @@ bool Compile(const char* src, const char* target, std::vector<DWORD>& out)
     return true;
 }
 
-struct Shaders
+struct AOShaders
 {
-    IDirect3DDevice9*            device   = nullptr;
-    IDirect3DVertexShader9*      vs       = nullptr;
-    IDirect3DPixelShader9*       blur     = nullptr;
-    IDirect3DPixelShader9*       temporal = nullptr; // null = no temporal, blur only
-    IDirect3DVertexDeclaration9* decl     = nullptr;
-    bool                         ok       = false;
-} g_shaders;
+    IDirect3DDevice9* device = nullptr;
+    IDirect3DVertexShader9* vs = nullptr;
+    IDirect3DPixelShader9* blur = nullptr;
+    IDirect3DPixelShader9* temporal = nullptr; // null = no temporal, blur only
+    IDirect3DVertexDeclaration9* decl = nullptr;
+    bool ok = false;
+};
+static AOShaders g_shaders;
 
-bool InitShaders(IDirect3DDevice9* dev)
+static bool InitShaders(IDirect3DDevice9* dev)
 {
     if (g_shaders.device == dev)
         return g_shaders.ok;
@@ -228,20 +228,20 @@ bool InitShaders(IDirect3DDevice9* dev)
 
 // one of our full screen passes into target, s1/s2 get the given textures (s0 keeps SFM's normal/depth buffer)
 // everything it touches gets put back so SFM's next draw sees the same state
-bool RunPass(IDirect3DDevice9* dev, IDirect3DPixelShader9* shader, IDirect3DTexture9* target, const D3DVIEWPORT9& vp,
-             IDirect3DTexture9* tex1, IDirect3DTexture9* tex2, IDirect3DTexture9* tex3, const float* consts,
-             UINT constCount)
+static bool RunPass(IDirect3DDevice9* dev, IDirect3DPixelShader9* shader, IDirect3DTexture9* target, const D3DVIEWPORT9& vp,
+                    IDirect3DTexture9* tex1, IDirect3DTexture9* tex2, IDirect3DTexture9* tex3, const float* consts,
+                    UINT constCount)
 {
     IDirect3DSurface9* surf = nullptr;
     if (!target || FAILED(target->GetSurfaceLevel(0, &surf)))
         return false;
 
-    IDirect3DPixelShader9*       ps   = nullptr;
-    IDirect3DVertexShader9*      vs   = nullptr;
+    IDirect3DPixelShader9* ps = nullptr;
+    IDirect3DVertexShader9* vs = nullptr;
     IDirect3DVertexDeclaration9* decl = nullptr;
-    IDirect3DBaseTexture9*       old[3] = {};
-    IDirect3DVertexBuffer9*      vb   = nullptr;
-    UINT                         vbOffset = 0, vbStride = 0;
+    IDirect3DBaseTexture9* old[3] = {};
+    IDirect3DVertexBuffer9* vb = nullptr;
+    UINT vbOffset = 0, vbStride = 0;
     dev->GetPixelShader(&ps);
     dev->GetVertexShader(&vs);
     dev->GetVertexDeclaration(&decl);
@@ -296,28 +296,28 @@ bool RunPass(IDirect3DDevice9* dev, IDirect3DPixelShader9* shader, IDirect3DText
 }
 
 // 4x4 inverse (rows), false if it cant be inverted
-bool Invert4(const float m[16], float out[16])
+static bool Invert4(const float m[16], float out[16])
 {
     double inv[16], det;
     const double* a = nullptr;
-    double        d[16];
+    double d[16];
     for (int i = 0; i < 16; ++i)
         d[i] = m[i];
     a = d;
-    inv[0]  = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
-    inv[4]  = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
-    inv[8]  = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
     inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
-    inv[1]  = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
-    inv[5]  = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
-    inv[9]  = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
     inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
-    inv[2]  = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
-    inv[6]  = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
     inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
     inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
-    inv[3]  = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
-    inv[7]  = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
     inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
     inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
     det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
@@ -332,17 +332,17 @@ bool Invert4(const float m[16], float out[16])
 struct Camera
 {
     float viewProj[16]; // c5-c8
-    float eye[4];       // c3
-    float eyeDir[4];    // c4
-    float uvOffset[2];  // c9.zw
+    float eye[4]; // c3
+    float eyeDir[4]; // c4
+    float uvOffset[2]; // c9.zw
 };
-Camera   g_lastCam      = {};
-uint32_t g_aoFrame      = 0; // AO draws seen
-uint32_t g_lastTemporal = 0; // AO draw the history was last updated on, gap = start over
-int      g_histIndex    = 0;
+static Camera g_lastCam = {};
+static uint32_t g_aoFrame = 0; // AO draws seen
+static uint32_t g_lastTemporal = 0; // AO draw the history was last updated on, gap = start over
+static int g_histIndex = 0;
 
 // AO -> history (temporal) -> g_blur (light tent), returns the texture to upscale, null = use g_half as is
-IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, const float c2[4], const Camera& cam, float sc)
+static IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, const float c2[4], const Camera& cam, float sc)
 {
     if (!g_blur || !InitShaders(dev))
         return nullptr;
@@ -351,7 +351,7 @@ IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, con
                               float(halfVp.Y + halfVp.Height - 1)};
 
     IDirect3DTexture9* src = g_half;
-    float              inv[16];
+    float inv[16];
     if (g_shaders.temporal && g_hist[0] && g_hist[1] && Invert4(cam.viewProj, inv))
     {
         // fresh textures, or the mode was off for a while
@@ -382,10 +382,10 @@ IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, con
         if (RunPass(dev, g_shaders.temporal, next, halfVp, g_half, prev, g_half, &consts[0][0], 18))
         {
             g_histIndex ^= 1;
-            g_histValid    = true;
+            g_histValid = true;
             g_lastTemporal = g_aoFrame;
-            g_lastCam      = cam;
-            src            = next;
+            g_lastCam = cam;
+            src = next;
         }
     }
     const float blurConsts[3][4] = {
@@ -398,8 +398,8 @@ IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, con
 // -----------------------------------------------------------------------------
 
 // AO at half res, false = let SFM draw it normally
-bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
-               UINT primCount)
+static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
+                      UINT primCount)
 {
     if (g_stretchFailed)
         return false;
@@ -420,7 +420,7 @@ bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minI
     // same layout as SFM's target at 1/sc scale, the viewport keeps its (scaled) offset
     const UINT hw = (desc.Width + sc - 1) / sc, hh = (desc.Height + sc - 1) / sc;
     D3DVIEWPORT9 halfVp = {vp.X / sc, vp.Y / sc, (vp.Width + sc - 1) / sc, (vp.Height + sc - 1) / sc, vp.MinZ, vp.MaxZ};
-    halfVp.Width  = (std::min)(halfVp.Width, hw - halfVp.X);
+    halfVp.Width = (std::min)(halfVp.Width, hw - halfVp.X);
     halfVp.Height = (std::min)(halfVp.Height, hh - halfVp.Y);
     if (vp.Width < 16 || vp.Height < 16 || !EnsureHalf(dev, hw, hh, desc.Format))
     {
@@ -437,7 +437,7 @@ bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minI
 
     // the camera SFM gave this AO pass, the temporal pass needs it now and next frame
     Camera cam = {};
-    float  c9[4] = {};
+    float c9[4] = {};
     dev->GetPixelShaderConstantF(5, cam.viewProj, 4);
     dev->GetPixelShaderConstantF(3, cam.eye, 1);
     dev->GetPixelShaderConstantF(4, cam.eyeDir, 1);
@@ -447,7 +447,7 @@ bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minI
     // temporal mode: shift the noise pattern (cNoiseOffset, c1) every frame so the history averages it out
     // R2 sequence = evenly spread offsets frame to frame, the noise texture wraps so any offset is fine
     const bool temporal = !Opt::aoHalfResRaw;
-    float      c1[4]    = {};
+    float c1[4] = {};
     dev->GetPixelShaderConstantF(1, c1, 1);
     const float movedC1[4] = {c1[0] + float(std::fmod(g_aoFrame * 0.7548776662, 1.0)),
                               c1[1] + float(std::fmod(g_aoFrame * 0.5698402910, 1.0)), c1[2], c1[3]};
@@ -471,7 +471,7 @@ bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minI
         result->GetSurfaceLevel(0, &up);
     const RECT src = {LONG(halfVp.X), LONG(halfVp.Y), LONG(halfVp.X + halfVp.Width), LONG(halfVp.Y + halfVp.Height)};
     const RECT dst = {LONG(vp.X), LONG(vp.Y), LONG(vp.X + vp.Width), LONG(vp.Y + vp.Height)};
-    const bool ok  = SUCCEEDED(hr) && SUCCEEDED(dev->StretchRect(up, &src, rt, &dst, sc == 1 ? D3DTEXF_POINT : D3DTEXF_LINEAR));
+    const bool ok = SUCCEEDED(hr) && SUCCEEDED(dev->StretchRect(up, &src, rt, &dst, sc == 1 ? D3DTEXF_POINT : D3DTEXF_LINEAR));
     if (result)
         up->Release();
     if (!ok)
@@ -485,8 +485,8 @@ bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minI
     return true;
 }
 
-HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts,
-                                UINT startIndex, UINT primCount)
+static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts,
+                                       UINT startIndex, UINT primCount)
 {
     // only full screen quad draws, everything else goes straight through
     if (primCount == 2 && numVerts == 4)
@@ -506,8 +506,8 @@ HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, IN
                 if (down && !g_toggleWasDown)
                 {
                     const bool smoothed = !Opt::aoHalfRes && !Opt::aoHalfResRaw;
-                    Opt::aoHalfResRaw   = Opt::aoHalfRes;
-                    Opt::aoHalfRes      = smoothed;
+                    Opt::aoHalfResRaw = Opt::aoHalfRes;
+                    Opt::aoHalfRes = smoothed;
                     LOG("fast preview AO %s\n", Opt::aoHalfRes ? "ON (temporal)" : Opt::aoHalfResRaw ? "ON (raw)" : "OFF");
                 }
                 g_toggleWasDown = down;
@@ -526,13 +526,11 @@ HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, IN
     return g_drawHook.stdcall<HRESULT>(dev, type, base, minIndex, numVerts, startIndex, primCount);
 }
 
-HRESULT __stdcall hkReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
+static HRESULT __stdcall hkReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
     ReleaseHalf(); // D3DPOOL_DEFAULT, has to be gone before a reset
     return g_resetHook.stdcall<HRESULT>(dev, pp);
 }
-
-} // namespace
 
 bool InstallAOHalfRes()
 {
@@ -542,9 +540,9 @@ bool InstallAOHalfRes()
         ForgetIfTargetUnloaded(g_resetHook);
     });
     WhenSfmDeviceReady([](IDirect3DDevice9* dev) {
-        void** vt   = *reinterpret_cast<void***>(dev);
+        void** vt = *reinterpret_cast<void***>(dev);
         g_resetHook = safetyhook::create_inline(vt[16], reinterpret_cast<void*>(&hkReset));
-        g_drawHook  = safetyhook::create_inline(vt[82], reinterpret_cast<void*>(&hkDrawIndexed));
+        g_drawHook = safetyhook::create_inline(vt[82], reinterpret_cast<void*>(&hkDrawIndexed));
         // the device usually shows up after boot's refresh, so match the options here (nothing's been made yet)
         if (!Opt::aoHalfRes && !Opt::aoHalfResRaw)
         {

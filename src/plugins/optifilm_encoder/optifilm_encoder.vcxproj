@@ -18,6 +18,9 @@
     <ClInclude Include="fpng.h" />
     <ClInclude Include="..\optifilm\encoderProtocol.h" />
   </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="optifilm_encoder.rc" />
+  </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>18.0</VCProjectVersion>
     <Keyword>Win32Proj</Keyword>
@@ -69,7 +72,9 @@
       <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebug</RuntimeLibrary>
     </ClCompile>
     <Link>
-      <SubSystem>Console</SubSystem>
+      <!-- windowless app (no hidden console), wmain stays the entry -->
+      <SubSystem>Windows</SubSystem>
+      <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
     </Link>
     <!-- if the encoder is running (an export in progress) the copy fails, thats only a warning -->
     <PostBuildEvent>
@@ -94,8 +99,11 @@ exit /b 0</Command>
       <PreprocessorDefinitions>NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>
-      <GenerateDebugInformation>false</GenerateDebugInformation>
+      <!-- keeps a debug directory / pdb path in the exe, stripped tiny binaries look more suspicious -->
+      <GenerateDebugInformation>true</GenerateDebugInformation>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
+      <OptimizeReferences>true</OptimizeReferences>
+      <EnableCOMDATFolding>true</EnableCOMDATFolding>
     </Link>
   </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -9,9 +9,7 @@
 // Settings edits optifilm.cfg and applies it live (Optifilm_ApplyConfig), change log reads optifilm_resources/changelog.txt
 // (new)/(updated) markers come back whenever changelog.txt changes
 
-namespace {
-
-const char* kScript = R"PY(
+static const char* kScript = R"PY(
 import os
 
 def _of_main():
@@ -37,9 +35,13 @@ def _of_main():
          "Limit the refreshes per second of these. (The viewport itself still runs at full speed. Needs Smoother frames on.)"),
         ('uiPlaybackCapHz', 'UI redraws per second', ''),
         ('elementViewerCap', 'Cap Element Viewer redraws during playback',
-         "The Element Viewer redraws every value row on every frame while playing, causes a LOT of frame loss. "
+         "The Element Viewer redraws every value row on every frame while playing, in some cases it can cause a lot of frame loss. "
          "If you have the Element Viewer open during playback, it now redraws at most this many times a second."),
         ('elementViewerCapHz', 'Element Viewer redraws per second', ''),
+        ('controlSliderCap', 'Cap animation set editor slider redraws during playback',
+         "Every control slider redraws whenever its value changes, with a lot of controls showing that's over a thousand "
+         "redraws a second while playing. They now redraw at most this many times a second during playback."),
+        ('controlSliderCapHz', 'Slider redraws per second', ''),
         ('viewportPaintDedupe', 'Skip duplicate viewport paints (~+5fps)',
          "Drops extra viewport repaints that would only show the same rendered frame again."),
         ('editorRepaintFix', 'Viewport repaint fix',
@@ -56,7 +58,7 @@ def _of_main():
         ('sfmPriority', 'SFM.exe high priority',
          "Gives SFM priority on the GPU and CPU, and stops Windows from slowing it down when it isn't the focused window. "
          "Helps when browsers, Steam or other animated windows are open on another monitor."),
-        ('unfocusedFullSpeed',"Full speed when SFM isn't focused",
+        ('unfocusedFullSpeed', "Full speed when SFM isn't focused",
          "SFM's engine waits up to 50ms every frame for input while it thinks SFM is in the background. "
          "This removes that wait, so playback keeps its speed when you click another window."),
         ('cacheDisplayQueries', 'Cache display queries',
@@ -64,7 +66,7 @@ def _of_main():
          "Fewer calls that other open apps can slow down."),
         ('#', 'Rigs and motion paths', ''),
         ('reduceFKLag', 'Smooth FK posing on IK rigs',
-         "Postpones motion path rebuilds while you drag a control; the path updates once you stop. "),
+         "Postpones motion path rebuilds while you drag a control; the path updates once you stop."),
         ('attrNameCache', 'Faster attribute lookups (~+5fps)',
          "Remembers the internal id for attribute names SFM looks up every frame (position, transform...) instead of re-hashing the name each time."),
         ('fastExprParse', 'Faster rig expressions (~+15fps)',
@@ -86,15 +88,24 @@ def _of_main():
         ('aoResolution', 'Fast preview AO resolution',
          "Auto uses half resolution when SFM renders at 1440p or more and full resolution below that, where half looks too coarse. "
          "Full resolution keeps SFM's AO quality and only adds the temporal smoothing (no speed-up)."),
+        ('#', 'Volumetric lights', ''),
+        ('volumetricCutFix', 'No volumetric flash on shot cuts',
+         "SFM keeps the previous shot's light alive for a few frames after a cut and still draws its volumetric, "
+         "so the first frame of the next shot comes out brighter in playback and exports. This only draws volumetrics of lights SFM is using this frame."),
+        ('volumetricSinglePass', 'Volumetric lights in one pass (READ)',
+         "Only enable this if your session has multiple overlapping volumetric lights! Otherwise for simple scenes with one or no volumetric lights, this will LOWER performance! "
+         "SFM draws every volumetric light as 64 slices blended into the image one by one, the main cost of exports with volumetrics. "
+         "This draws each light in one pass with the same planes, textures and math. Viewport and exports."),
         ('#', 'Graph editor and timeline', ''),
         ('smartKeyDrag', 'Faster graph editor key drag',
          "While you drag keys, only the newest mouse position is applied.\n"
-         "This reduces the laggy feel when dragging/manipulation keys in the graph editor."),
+         "This reduces the laggy feel when dragging/manipulating keys in the graph editor."),
         ('smartKeyDrag_minMs', 'Minimum ms between drag updates', ''),
-        ('graphEditorStability', 'Graph editor stability',
-         "Guards against timeline and undo problems while editing in the graph editor."),
-        ('timelineFPSBoost', 'Faster timeline drawing (~+10-60fps)',
+        ('timelineFPSBoost', 'Faster timeline drawing (~+10fps or more)',
          "Skips the costly timeline number centering (numbers become right-aligned) and stops lower timestrip redraws."),
+        ('playheadRepaintTrim', 'Timeline playhead only repaints itself (experimental)',
+         "When the playhead moves, SFM redraws the whole width of the timeline (clips, film strip, motion editor, graph editor curves...) every frame. "
+         "This only redraws the thin strips where the playhead was and where it is now. Same picture, less drawing during playback."),
         ('#', 'Export', ''),
         ('asyncImageExport', 'Faster PNG / JPG export (background encoding)',
          "SFM compresses every exported PNG / JPG frame on its main thread, at 4K that's ~4s a frame while rendering it takes "
@@ -118,7 +129,7 @@ def _of_main():
          "Unloads unused materials when the model viewer is closed."),
         ('stopMDLCrash', 'Prevent model loader menu crashes',
          "Shows a warning instead of crashing when a model's animation evaluation faults."),
-        ('skipResMsg', 'Skip the resolution message', 'Skips the resolution warning when SFM is set to a higher resolution than yor display. Applies on restart.'),
+        ('skipResMsg', 'Skip the resolution message', 'Skips the resolution warning when SFM is set to a higher resolution than your display. Applies on restart.'),
         ('f6AllToggle', 'F6 turns all options off / on',
          "Press F6 in SFM to turn every Optifilm option off, press again to turn them all on. Handy for comparing fps. "
          "Doesn't change your saved settings, changing any setting or restarting puts them back."),
@@ -130,7 +141,7 @@ def _of_main():
          "The Avg FPS label in the status bar. Off = it's hidden and stops updating."),
     ]
     # number settings, always a number box (a value of 0/1 would otherwise look like a checkbox)
-    NUMBERS = {'smartKeyDrag_minMs', 'pathPulseHz', 'uiPlaybackCapHz', 'aoTemporalPercent', 'elementViewerCapHz'}
+    NUMBERS = {'smartKeyDrag_minMs', 'pathPulseHz', 'uiPlaybackCapHz', 'aoTemporalPercent', 'elementViewerCapHz', 'controlSliderCapHz'}
     # number settings that take decimals: (min, max, step)
     DECIMALS = {'aoTemporalPercent': (1.0, 100.0, 1.0)}
     # options shown as a dropdown, the value saved is the index
@@ -145,6 +156,7 @@ def _of_main():
         'smartKeyDrag_minMs': 'smartKeyDrag',
         'pathPulseHz': 'pathPulseLimit',
         'elementViewerCapHz': 'elementViewerCap',
+        'controlSliderCapHz': 'controlSliderCap',
     }
 
     # workshop/addons/optifilm_resources/changelog.txt
@@ -559,16 +571,16 @@ def _of_main():
 _of_main()
 )PY";
 
-std::string g_code;
-int         g_tries = 0;
+static std::string g_code;
+static int g_tries = 0;
 
-void Replace(std::string& s, const std::string& what, const std::string& with)
+static void Replace(std::string& s, const std::string& what, const std::string& with)
 {
     for (size_t p = s.find(what); p != std::string::npos; p = s.find(what, p + with.size()))
         s.replace(p, what.size(), with);
 }
 
-void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD)
+static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD)
 {
     ++g_tries;
     RunPythonString(g_code.c_str());
@@ -587,7 +599,7 @@ void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD)
 }
 
 // full path of optifilm_v1e.dll
-std::string DllPath()
+static std::string DllPath()
 {
     HMODULE self = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -598,15 +610,13 @@ std::string DllPath()
 }
 
 // get "v1e" from optifilm_v1e.dll
-std::string Version()
+static std::string Version()
 {
     std::string name = DllPath();
-    name             = name.substr(name.find_last_of("\\/") + 1);
+    name = name.substr(name.find_last_of("\\/") + 1);
     const size_t us = name.find('_'), dot = name.rfind('.');
     return us != std::string::npos && dot != std::string::npos && dot > us ? name.substr(us + 1, dot - us - 1) : "";
 }
-
-} // namespace
 
 bool InstallOptifilmMenu(const std::string& configPath)
 {

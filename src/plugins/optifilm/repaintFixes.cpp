@@ -10,39 +10,36 @@
 #include "liveOptions.h"
 #include "playbackFps.h"
 
-// ------------------ Handle the viewport editor repaint storm (opt12) ------------------
+// ------------------ Handle the viewport editor repaint storm (editorRepaintFix) ------------------
 // every frame SFM refreshes the camera button then repaints the whole viewport editor (3D viewport included)
 // it'll only repaint when the camera / work camera / button size actually changes, plus once a second just in case
 
 extern uintptr_t ifm_base;
 
-namespace {
-
 constexpr uintptr_t kEditorUpdateCall = 0x1AFC2B;
-constexpr uintptr_t kIsWorkCamera     = 0x1191F0; // __thiscall bool (void* cameraState)
-constexpr uint32_t  kCameraState      = 0x30;     // editor+0x30
-constexpr uint32_t  kCameraButton     = 0xBC;     // editor+0xBC: QAbstractButton*
+constexpr uintptr_t kIsWorkCamera = 0x1191F0; // __thiscall bool (void* cameraState)
+constexpr uint32_t kCameraState = 0x30; // editor+0x30
+constexpr uint32_t kCameraButton = 0xBC; // editor+0xBC: QAbstractButton*
 
 using fnWidgetUpdate = void(__thiscall*)(void* widget);
-using fnIsWork       = bool(__thiscall*)(void* state);
-using fnGetCamera    = void*(__thiscall*)(void* holder);
-fnWidgetUpdate QWidget_update = nullptr;
+using fnIsWork = bool(__thiscall*)(void* state);
+using fnGetCamera = void*(__thiscall*)(void* holder);
+static fnWidgetUpdate QWidget_update = nullptr;
 
 struct ButtonState
 {
-    bool   isWork  = false;
-    void*  camera  = nullptr;
-    int    width   = -1;
-    DWORD  lastHit = 0;
+    bool isWork = false;
+    void* camera = nullptr;
+    int width = -1;
+    DWORD lastHit = 0;
 };
-std::map<void*, ButtonState> g_editors;
-uint32_t g_skipped = 0, g_passed = 0;
-CallPatch g_editorPatch;
+static std::map<void*, ButtonState> g_editors;
+static CallPatch g_editorPatch;
 
-void __fastcall EditorUpdate(char* editor)
+static void __fastcall EditorUpdate(char* editor)
 {
     char* state = *reinterpret_cast<char**>(editor + kCameraState);
-    char* btn   = *reinterpret_cast<char**>(editor + kCameraButton);
+    char* btn = *reinterpret_cast<char**>(editor + kCameraButton);
     if (!state || !btn || !Opt::editorRepaintFix)
     {
         QWidget_update(editor);
@@ -53,26 +50,21 @@ void __fastcall EditorUpdate(char* editor)
     if (!now.isWork)
     {
         void* holder = state + 24; // same getter SFM uses for the camera name
-        now.camera   = (*reinterpret_cast<fnGetCamera**>(holder))[2](holder);
+        now.camera = (*reinterpret_cast<fnGetCamera**>(holder))[2](holder);
     }
     const int* geom = *reinterpret_cast<int**>(btn + 16); // QWidgetData: crect at +16 (x1,y1,x2,y2)
-    now.width       = geom ? geom[6] - geom[4] : -1;
+    now.width = geom ? geom[6] - geom[4] : -1;
 
     ButtonState& last = g_editors[editor];
-    const DWORD  tick = GetTickCount();
+    const DWORD tick = GetTickCount();
     if (now.isWork != last.isWork || now.camera != last.camera || now.width != last.width ||
         tick - last.lastHit >= 1000)
     {
         now.lastHit = tick;
-        last        = now;
-        ++g_passed;
+        last = now;
         QWidget_update(editor);
-        return;
     }
-    ++g_skipped;
 }
-
-} // namespace
 
 bool InstallViewportEditorRepaintFix()
 {
@@ -95,40 +87,38 @@ bool InstallViewportEditorRepaintFix()
 }
 // -----------------------------------------------------------------------------
 
-// ------------------ Handle duplicate viewport paints (opt13) ------------------
+// ------------------ Handle duplicate viewport paints (viewportPaintDedupe) ------------------
 // on top of the repaint after each render, SFM spams update() on the viewport which paints + Presents the same frame again
 // while renders are coming in we drop those, if renders stop the dropped update still gets sent
 
-namespace {
-
-SafetyHookInline g_vpUpdateHook, g_vpRepaintRectHook, g_vpRepaintRegionHook;
+static SafetyHookInline g_vpUpdateHook, g_vpRepaintRectHook, g_vpRepaintRegionHook;
 
 constexpr DWORD kRendersFlowingMs = 100; // repaint this recent = renders are coming in
-constexpr UINT  kFallbackMs       = 50;
+constexpr UINT kFallbackMs = 50;
 
 struct ViewportState
 {
     DWORD lastRepaint = 0;
-    bool  pending     = false; // dropped an update since the last repaint
+    bool pending = false; // dropped an update since the last repaint
 };
-std::map<void*, bool>          g_isViewport; // widget -> is a CQViewportArea
-std::map<void*, ViewportState> g_viewports;
-UINT_PTR                       g_fallbackTimer = 0;
+static std::map<void*, bool> g_isViewport; // widget -> is a CQViewportArea
+static std::map<void*, ViewportState> g_viewports;
+static UINT_PTR g_fallbackTimer = 0;
 
-bool IsViewport(void* widget)
+static bool IsViewport(void* widget)
 {
     auto it = g_isViewport.find(widget);
     if (it != g_isViewport.end())
         return it->second;
-    using fnMeta     = const void*(__thiscall*)(void*);
+    using fnMeta = const void*(__thiscall*)(void*);
     const void* meta = (*reinterpret_cast<fnMeta**>(widget))[0](widget);
     const char* name = meta ? *reinterpret_cast<const char* const*>(static_cast<const char*>(meta) + 4) : nullptr;
-    const bool  is   = name && std::strcmp(name, "CQViewportArea") == 0;
+    const bool is = name && std::strcmp(name, "CQViewportArea") == 0;
     g_isViewport[widget] = is;
     return is;
 }
 
-void CALLBACK FallbackTimer(HWND, UINT, UINT_PTR, DWORD)
+static void CALLBACK FallbackTimer(HWND, UINT, UINT_PTR, DWORD)
 {
     KillTimer(nullptr, g_fallbackTimer);
     g_fallbackTimer = 0;
@@ -136,13 +126,13 @@ void CALLBACK FallbackTimer(HWND, UINT, UINT_PTR, DWORD)
     {
         if (!vp.pending)
             continue;
-        vp.pending     = false;
+        vp.pending = false;
         vp.lastRepaint = 0; // renders stopped, let it through
         QWidget_update(widget);
     }
 }
 
-void __fastcall hkViewportUpdate(void* widget, void* /*edx*/, const void* rect)
+static void __fastcall hkViewportUpdate(void* widget, void* /*edx*/, const void* rect)
 {
     if (Opt::viewportPaintDedupe && widget && IsViewport(widget))
     {
@@ -158,29 +148,27 @@ void __fastcall hkViewportUpdate(void* widget, void* /*edx*/, const void* rect)
     g_vpUpdateHook.thiscall<void>(widget, rect);
 }
 
-void NoteRepaint(void* widget)
+static void NoteRepaint(void* widget)
 {
     if (widget && IsViewport(widget))
     {
         ViewportState& vp = g_viewports[widget];
-        vp.lastRepaint    = GetTickCount();
-        vp.pending        = false;
+        vp.lastRepaint = GetTickCount();
+        vp.pending = false;
     }
 }
 
-void __fastcall hkViewportRepaintRect(void* widget, void* /*edx*/, const void* rect)
+static void __fastcall hkViewportRepaintRect(void* widget, void* /*edx*/, const void* rect)
 {
     NoteRepaint(widget);
     g_vpRepaintRectHook.thiscall<void>(widget, rect);
 }
 
-void __fastcall hkViewportRepaintRegion(void* widget, void* /*edx*/, const void* region)
+static void __fastcall hkViewportRepaintRegion(void* widget, void* /*edx*/, const void* region)
 {
     NoteRepaint(widget);
     g_vpRepaintRegionHook.thiscall<void>(widget, region);
 }
-
-} // namespace
 
 bool InstallViewportPaintDedupe()
 {
@@ -189,8 +177,8 @@ bool InstallViewportPaintDedupe()
         return false;
     if (!QWidget_update)
         QWidget_update = reinterpret_cast<fnWidgetUpdate>(GetProcAddress(qtGui, "?update@QWidget@@QAEXXZ"));
-    void* updateRect    = GetProcAddress(qtGui, "?update@QWidget@@QAEXABVQRect@@@Z");
-    void* repaintRect   = GetProcAddress(qtGui, "?repaint@QWidget@@QAEXABVQRect@@@Z");
+    void* updateRect = GetProcAddress(qtGui, "?update@QWidget@@QAEXABVQRect@@@Z");
+    void* repaintRect = GetProcAddress(qtGui, "?repaint@QWidget@@QAEXABVQRect@@@Z");
     void* repaintRegion = GetProcAddress(qtGui, "?repaint@QWidget@@QAEXABVQRegion@@@Z");
     if (!QWidget_update || !updateRect || !repaintRect || !repaintRegion)
     {
@@ -198,9 +186,9 @@ bool InstallViewportPaintDedupe()
         return false;
     }
     // repaint hooks first so nothing gets dropped before repaints are tracked
-    g_vpRepaintRectHook   = safetyhook::create_inline(repaintRect, reinterpret_cast<void*>(&hkViewportRepaintRect));
+    g_vpRepaintRectHook = safetyhook::create_inline(repaintRect, reinterpret_cast<void*>(&hkViewportRepaintRect));
     g_vpRepaintRegionHook = safetyhook::create_inline(repaintRegion, reinterpret_cast<void*>(&hkViewportRepaintRegion));
-    g_vpUpdateHook        = safetyhook::create_inline(updateRect, reinterpret_cast<void*>(&hkViewportUpdate));
+    g_vpUpdateHook = safetyhook::create_inline(updateRect, reinterpret_cast<void*>(&hkViewportUpdate));
     if (!g_vpRepaintRectHook || !g_vpRepaintRegionHook || !g_vpUpdateHook)
     {
         g_vpUpdateHook = {};
@@ -220,82 +208,117 @@ bool InstallViewportPaintDedupe()
 // ------------------ Handle the Element Viewer redrawing every frame (elementViewerCap) ------------------
 // the Element Viewer (attribute tree) repaints every frame during playback, and each visible row fills a hidden
 // label / line edit with the value and renders it (CQPropertyEditorDelegate paint), ~30% of a frame with animated rows
-// so right after it paints during playback we turn updates off on its viewport, a timer turns them back on
-// elementViewerCapHz times a second, which repaints it once (same trick as timelineFPSBoost on the timestrips)
-
-namespace {
+// so right after it paints during playback its viewport gets held: paints skip SFM's drawing until a timer lets one
+// through elementViewerCapHz times a second
+// held = WA_OpaquePaintEvent on the viewport, so Qt doesnt clear it before the (skipped) paint and the last frame
+// stays on screen (turning its updates off instead makes Qt paint the empty background there whenever something
+// else redraws over it = flashes)
 
 constexpr uintptr_t kTreePaintEvent = 0x12FB90; // CQPropertyEditorTreeView::paintEvent, __thiscall (view, QPaintEvent*)
+constexpr int kOpaquePaint = 4; // Qt::WA_OpaquePaintEvent
+constexpr int kMaxHeld = 8;
 
-using fnViewport   = void*(__thiscall*)(const void* scrollArea);
-using fnSetUpdates = void(__thiscall*)(void* widget, bool enable);
-using fnGuard      = void(__cdecl*)(void** ptr);
-fnViewport   QAbstractScrollArea_viewport = nullptr;
-fnSetUpdates QWidget_setUpdatesEnabled    = nullptr;
-fnGuard      addGuard = nullptr, removeGuard = nullptr;
+using fnViewport = void*(__thiscall*)(const void* scrollArea);
+using fnSetAttribute = void(__thiscall*)(void* widget, int attribute, bool on);
+using fnGuard = void(__cdecl*)(void** ptr);
+static fnViewport QAbstractScrollArea_viewport = nullptr;
+static fnSetAttribute QWidget_setAttribute = nullptr;
+static fnGuard addGuard = nullptr, removeGuard = nullptr;
 
-SafetyHookInline g_treePaintHook;
-void*            g_heldViewports[8] = {}; // guarded, Qt nulls them if the widget dies
-UINT_PTR         g_capTimer         = 0;
+static SafetyHookInline g_treePaintHook;
+struct Held
+{
+    void* viewport = nullptr; // guarded, Qt nulls it if the widget dies
+    bool wasOpaque = false;
+};
+static Held g_held[kMaxHeld];
+static UINT_PTR g_capTimer = 0;
 
-void CALLBACK CapTimer(HWND, UINT, UINT_PTR, DWORD)
+static bool HasAttribute(void* widget, int attribute)
+{
+    const int* data = *reinterpret_cast<int**>(static_cast<char*>(widget) + 16); // QWidgetData, +4 = widget_attributes
+    return data && (data[1] & (1 << attribute));
+}
+
+static Held* FindHeld(void* vp)
+{
+    for (Held& h : g_held)
+        if (h.viewport && h.viewport == vp)
+            return &h;
+    return nullptr;
+}
+
+// back to normal + one full repaint with the current values
+static void Release(Held& h)
+{
+    void* w = h.viewport;
+    removeGuard(&h.viewport);
+    h.viewport = nullptr;
+    if (!w)
+        return;
+    if (!h.wasOpaque)
+        QWidget_setAttribute(w, kOpaquePaint, false);
+    QWidget_update(w);
+}
+
+static void ReleaseAll()
+{
+    for (Held& h : g_held)
+        if (h.viewport)
+            Release(h);
+}
+
+static void CALLBACK CapTimer(HWND, UINT, UINT_PTR, DWORD)
 {
     KillTimer(nullptr, g_capTimer);
     g_capTimer = 0;
-    for (void*& vp : g_heldViewports)
-    {
-        if (!vp)
-            continue;
-        void* w = vp;
-        removeGuard(&vp);
-        vp = nullptr;
-        QWidget_setUpdatesEnabled(w, true); // also repaints it, the paint hook holds it again if still playing
-    }
+    ReleaseAll();
 }
 
-void __fastcall hkTreePaintEvent(void* view, void* /*edx*/, void* event)
+static void __fastcall hkTreePaintEvent(void* view, void* /*edx*/, void* event)
 {
-    g_treePaintHook.thiscall<void>(view, event);
-    if (!Opt::elementViewerCap || !SfmPlaying())
-        return;
     void* vp = QAbstractScrollArea_viewport(view);
-    if (!vp)
+    if (vp && FindHeld(vp))
+        return; // held: Qt didnt clear it, the last painted frame stays
+    g_treePaintHook.thiscall<void>(view, event);
+    if (!vp || !Opt::elementViewerCap || !SfmPlaying())
         return;
-    void** slot = nullptr;
-    for (void*& held : g_heldViewports)
-    {
-        if (held == vp)
-            return; // already held
-        if (!held && !slot)
-            slot = &held;
-    }
+    Held* slot = nullptr;
+    for (Held& h : g_held)
+        if (!h.viewport)
+        {
+            slot = &h;
+            break;
+        }
     if (!slot)
         return;
     if (!g_capTimer)
-        g_capTimer = SetTimer(nullptr, 0, 1000 / (Opt::elementViewerCapHz > 0 ? Opt::elementViewerCapHz : 10), &CapTimer);
+        g_capTimer = SetTimer(nullptr, 0, 1000 / (Opt::elementViewerCapHz > 0 ? Opt::elementViewerCapHz : 30), &CapTimer);
     if (!g_capTimer)
         return; // no timer = never hold, it would stay frozen
-    *slot = vp;
-    addGuard(slot);
-    QWidget_setUpdatesEnabled(vp, false);
+    slot->viewport = vp;
+    slot->wasOpaque = HasAttribute(vp, kOpaquePaint);
+    addGuard(&slot->viewport);
+    QWidget_setAttribute(vp, kOpaquePaint, true);
 }
-
-} // namespace
 
 bool InstallElementViewerCap()
 {
-    HMODULE qtGui  = GetModuleHandleA("QtGui4.dll");
+    HMODULE qtGui = GetModuleHandleA("QtGui4.dll");
     HMODULE qtCore = GetModuleHandleA("QtCore4.dll");
     if (!qtGui || !qtCore)
         return false;
+    if (!QWidget_update)
+        QWidget_update = reinterpret_cast<fnWidgetUpdate>(GetProcAddress(qtGui, "?update@QWidget@@QAEXXZ"));
     QAbstractScrollArea_viewport =
         reinterpret_cast<fnViewport>(GetProcAddress(qtGui, "?viewport@QAbstractScrollArea@@QBEPAVQWidget@@XZ"));
-    QWidget_setUpdatesEnabled = reinterpret_cast<fnSetUpdates>(GetProcAddress(qtGui, "?setUpdatesEnabled@QWidget@@QAEX_N@Z"));
-    addGuard    = reinterpret_cast<fnGuard>(GetProcAddress(qtCore, "?addGuard@QMetaObject@@SAXPAPAVQObject@@@Z"));
+    QWidget_setAttribute =
+        reinterpret_cast<fnSetAttribute>(GetProcAddress(qtGui, "?setAttribute@QWidget@@QAEXW4WidgetAttribute@Qt@@_N@Z"));
+    addGuard = reinterpret_cast<fnGuard>(GetProcAddress(qtCore, "?addGuard@QMetaObject@@SAXPAPAVQObject@@@Z"));
     removeGuard = reinterpret_cast<fnGuard>(GetProcAddress(qtCore, "?removeGuard@QMetaObject@@SAXPAPAVQObject@@@Z"));
     // push ebp; mov ebp,esp; sub esp,58h
     static const unsigned char kPrologue[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x58};
-    if (!QAbstractScrollArea_viewport || !QWidget_setUpdatesEnabled || !addGuard || !removeGuard ||
+    if (!QWidget_update || !QAbstractScrollArea_viewport || !QWidget_setAttribute || !addGuard || !removeGuard ||
         std::memcmp(reinterpret_cast<void*>(ifm_base + kTreePaintEvent), kPrologue, sizeof(kPrologue)) != 0)
     {
         LOG("element viewer redraw cap: ifm.dll / Qt doesn't match, not installed\n");
@@ -311,7 +334,87 @@ bool InstallElementViewerCap()
 }
 // -----------------------------------------------------------------------------
 
-// held viewports / dropped updates still go out on their timers after a hook is off
+// ------------------ Handle the animation set editor sliders redrawing all the time (controlSliderCap) ------------------
+// every control slider asks for a repaint whenever its value changes, with a lot of controls showing that's 1000+
+// update() calls a second during playback: the control tree under them repaints and the whole panel gets copied to
+// the screen ~30 times a second (3-4ms of a frame, and those big copies are where the frame stalls land)
+// during playback the sliders that asked just get remembered, a timer sends their updates controlSliderCapHz times
+// a second. paused / scrubbing = SFM's own update right away
+
+constexpr uintptr_t kSliderValueChanged = 0x080080; // slider's IDmAttributeChangedListener, __thiscall (listener, x): update()
+constexpr uint32_t kSliderListenerOffset = 0x2C; // the listener sits at slider+0x2C
+constexpr int kMaxWaiting = 1024;
+
+static SafetyHookInline g_sliderChangedHook;
+static void* g_waiting[kMaxWaiting]; // guarded, Qt nulls a slot if the slider dies
+static int g_waitingCount = 0;
+static UINT_PTR g_sliderTimer = 0;
+
+static void FlushSliders()
+{
+    for (int i = 0; i < g_waitingCount; i++)
+    {
+        void* w = g_waiting[i];
+        removeGuard(&g_waiting[i]);
+        g_waiting[i] = nullptr;
+        if (w)
+            QWidget_update(w);
+    }
+    g_waitingCount = 0;
+}
+
+static void CALLBACK SliderTimer(HWND, UINT, UINT_PTR, DWORD)
+{
+    KillTimer(nullptr, g_sliderTimer);
+    g_sliderTimer = 0;
+    FlushSliders();
+}
+
+static void __fastcall hkSliderValueChanged(char* listener, void* /*edx*/, int x)
+{
+    if (!Opt::controlSliderCap || !SfmPlaying())
+    {
+        g_sliderChangedHook.thiscall<void>(listener, x);
+        return;
+    }
+    void* slider = listener - kSliderListenerOffset;
+    for (int i = 0; i < g_waitingCount; i++)
+        if (g_waiting[i] == slider)
+            return; // already waiting for the timer
+    if (!g_sliderTimer)
+        g_sliderTimer = SetTimer(nullptr, 0, 1000 / (Opt::controlSliderCapHz > 0 ? Opt::controlSliderCapHz : 30), &SliderTimer);
+    if (!g_sliderTimer || g_waitingCount >= kMaxWaiting)
+    {
+        g_sliderChangedHook.thiscall<void>(listener, x); // no timer / no room = it would never get its update
+        return;
+    }
+    g_waiting[g_waitingCount] = slider;
+    addGuard(&g_waiting[g_waitingCount]);
+    g_waitingCount++;
+}
+
+// after InstallElementViewerCap (uses its Qt functions)
+bool InstallControlSliderCap()
+{
+    // add ecx,-2Ch; call [QWidget::update]
+    static const unsigned char kPrologue[] = {0x83, 0xC1, 0xD4, 0xFF, 0x15};
+    if (!QWidget_update || !addGuard || !removeGuard ||
+        std::memcmp(reinterpret_cast<void*>(ifm_base + kSliderValueChanged), kPrologue, sizeof(kPrologue)) != 0)
+    {
+        LOG("control slider redraw cap: ifm.dll / Qt doesn't match, not installed\n");
+        return false;
+    }
+    g_sliderChangedHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm_base + kSliderValueChanged),
+                                                    reinterpret_cast<void*>(&hkSliderValueChanged));
+    if (!g_sliderChangedHook)
+        return false;
+    atexit([] { ForgetIfTargetUnloaded(g_sliderChangedHook); });
+    LOG("control slider redraw cap installed\n");
+    return true;
+}
+// -----------------------------------------------------------------------------
+
+// dropped viewport updates still go out on their timer after a hook is off, held Element Viewers are let go right away
 void RefreshRepaintFixHooks()
 {
     g_editorPatch.Set(Opt::editorRepaintFix);
@@ -320,5 +423,10 @@ void RefreshRepaintFixHooks()
     Switch(g_vpRepaintRectHook, Opt::viewportPaintDedupe);
     Switch(g_vpRepaintRegionHook, Opt::viewportPaintDedupe);
     Switch(g_vpUpdateHook, Opt::viewportPaintDedupe);
+    if (!Opt::elementViewerCap)
+        ReleaseAll(); // held ones would skip paints with nothing left to let them through
     Switch(g_treePaintHook, Opt::elementViewerCap);
+    if (!Opt::controlSliderCap && g_sliderChangedHook)
+        FlushSliders(); // the ones still waiting get their update now
+    Switch(g_sliderChangedHook, Opt::controlSliderCap);
 }

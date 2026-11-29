@@ -7,7 +7,7 @@ class WarnOverlay
 public:
     static WarnOverlay& Get();
 
-    void Start();       // main thread, from Load
+    void Start(); // main thread, from Load
     void NotifyFault(); // any thread, every caught fault
 
 private:

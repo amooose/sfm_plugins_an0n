@@ -1,12 +1,7 @@
 #include <windows.h>
-#include <atomic>
-#include <mutex>
-#include <string>
 #include "pythonBridge.h"
 
-// PyGILState_STATE is a small enum in the real Python headers; the actual CPython ABI passes/
-// returns it as a plain int-sized value, so a bare int here is binary-compatible without needing
-// Python.h.
+// PyGILState_STATE is just an int sized enum, so no Python.h needed
 using fnPy_IsInitialized = int(__cdecl*)();
 using fnPyGILState_Ensure = int(__cdecl*)();
 using fnPyGILState_Release = void(__cdecl*)(int);
@@ -67,30 +62,4 @@ bool RunPythonString(const char* code)
         OutputDebugStringA("[SFM] RunPythonString: script raised an exception (see SFM's own console/stdout)\n");
 
     return result == 0;
-}
-
-static std::mutex g_pendingMutex;
-static std::string g_pendingCode;
-static std::atomic<bool> g_hasPending{ false };
-
-void RequestPythonString(const char* code)
-{
-    std::lock_guard<std::mutex> lock(g_pendingMutex);
-    g_pendingCode = code;
-    g_hasPending.store(true);
-}
-
-void PumpPendingPythonRequests()
-{
-    if (!g_hasPending.load())
-        return;
-
-    std::string code;
-    {
-        std::lock_guard<std::mutex> lock(g_pendingMutex);
-        code = g_pendingCode;
-        g_hasPending.store(false);
-    }
-
-    RunPythonString(code.c_str());
 }

@@ -9,7 +9,6 @@
 // a hook only sits in SFM's code while a setting that needs it is on, off = SFM's original bytes are back
 // the hook objects (and their trampolines) stay around, so calling the original through them keeps working
 // every Refresh*Hooks runs on SFM's main thread: boot, Settings changes (Optifilm_ApplyConfig), F6
-// -----------------------------------------------------------------------------
 
 inline void Switch(SafetyHookInline& h, bool on)
 {
@@ -35,14 +34,14 @@ inline void Switch(TrampolineHook& h, bool on)
 struct CallPatch
 {
     unsigned char* site = nullptr;
-    unsigned char  orig[6] = {}, ours[6] = {};
-    bool           on = false;
+    unsigned char orig[6] = {}, ours[6] = {};
+    bool on = false;
 
     void Init(unsigned char* where, void* fn)
     {
         site = where;
         std::memcpy(orig, where, sizeof(orig));
-        ours[0]           = 0xE8; // call fn; nop
+        ours[0] = 0xE8; // call fn; nop
         const int32_t rel = int32_t(reinterpret_cast<uintptr_t>(fn) - (reinterpret_cast<uintptr_t>(where) + 5));
         std::memcpy(ours + 1, &rel, 4);
         ours[5] = 0x90;

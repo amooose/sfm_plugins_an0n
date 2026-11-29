@@ -13,25 +13,23 @@
 
 extern uintptr_t ifm_base;
 
-namespace {
-
 constexpr uintptr_t kGetSymbolSlot = 0xB3715C; // CDataModel vtable slot 50 (vtable 0xB37094)
-constexpr uintptr_t kGetSymbol     = 0x35ADC0; // __thiscall int* (dataModel, int* out, const char* name)
-constexpr uint32_t  kCacheSize     = 4096;     // power of 2
+constexpr uintptr_t kGetSymbol = 0x35ADC0; // __thiscall int* (dataModel, int* out, const char* name)
+constexpr uint32_t kCacheSize = 4096; // power of 2
 
 using fnGetSymbol = int*(__thiscall*)(void* dataModel, int* out, const char* name);
-fnGetSymbol oGetSymbol = nullptr;
+static fnGetSymbol oGetSymbol = nullptr;
 
 struct Entry
 {
     const char* name;
-    int         id;
+    int id;
 };
-Entry     g_cache[kCacheSize];
-uintptr_t g_rdataStart = 0, g_rdataEnd = 0;
-DWORD     g_mainThread = 0;
+static Entry g_cache[kCacheSize];
+static uintptr_t g_rdataStart = 0, g_rdataEnd = 0;
+static DWORD g_mainThread = 0;
 
-int* __fastcall hkGetSymbol(void* dataModel, void* /*edx*/, int* out, const char* name)
+static int* __fastcall hkGetSymbol(void* dataModel, void* /*edx*/, int* out, const char* name)
 {
     const uintptr_t p = reinterpret_cast<uintptr_t>(name);
     if (!Opt::attrNameCache || p < g_rdataStart || p >= g_rdataEnd || GetCurrentThreadId() != g_mainThread)
@@ -58,24 +56,22 @@ int* __fastcall hkGetSymbol(void* dataModel, void* /*edx*/, int* out, const char
 }
 
 // ifm.dll's read only data (.rdata), where its string literals live
-bool FindRData()
+static bool FindRData()
 {
     auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(ifm_base);
-    auto* nt  = reinterpret_cast<IMAGE_NT_HEADERS*>(ifm_base + dos->e_lfanew);
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(ifm_base + dos->e_lfanew);
     auto* sec = IMAGE_FIRST_SECTION(nt);
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
     {
         if (memcmp(sec->Name, ".rdata", 6) == 0 && !(sec->Characteristics & IMAGE_SCN_MEM_WRITE))
         {
             g_rdataStart = ifm_base + sec->VirtualAddress;
-            g_rdataEnd   = g_rdataStart + sec->Misc.VirtualSize;
+            g_rdataEnd = g_rdataStart + sec->Misc.VirtualSize;
             return true;
         }
     }
     return false;
 }
-
-} // namespace
 
 bool InstallAttrNameCache()
 {
@@ -86,8 +82,8 @@ bool InstallAttrNameCache()
         return false;
     }
     g_mainThread = GetCurrentThreadId();
-    oGetSymbol   = reinterpret_cast<fnGetSymbol>(*slot);
-    void* hook   = reinterpret_cast<void*>(&hkGetSymbol);
+    oGetSymbol = reinterpret_cast<fnGetSymbol>(*slot);
+    void* hook = reinterpret_cast<void*>(&hkGetSymbol);
     Patch::WriteBytes(slot, &hook, sizeof(hook));
     // put SFM's back on exit if ifm is still around, our code is about to go away
     atexit([] {
@@ -107,7 +103,7 @@ void RefreshAttrNameCacheHook()
     if (!oGetSymbol)
         return;
     void** slot = reinterpret_cast<void**>(ifm_base + kGetSymbolSlot);
-    void*  want = Opt::attrNameCache ? reinterpret_cast<void*>(&hkGetSymbol) : reinterpret_cast<void*>(oGetSymbol);
+    void* want = Opt::attrNameCache ? reinterpret_cast<void*>(&hkGetSymbol) : reinterpret_cast<void*>(oGetSymbol);
     if (*slot != want)
         Patch::WriteBytes(slot, &want, sizeof(want));
 }

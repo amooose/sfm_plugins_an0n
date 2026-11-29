@@ -22,43 +22,42 @@
 // so we keep one DC per window for our flushes instead, checked with WindowFromDC before every reuse
 // skipHiddenPresent: the frame you see is presented by the viewport's Qt paint (scene render target + overlays),
 // the engine also presents at the end of every frame to its own window, which SFM keeps hidden, so we drop those
-// flashGuard (win11 only, always with the deferral): on some win11 setups windows wipes a panel to white and asks for a repaint (expose / resize / DWM reset),
+// flashGuard (win11 only, always with the deferral): on some win11 setups windows wipes a panel to white
+// and asks for a repaint (expose / resize / DWM reset),
 // holding that repaint's copy shows the white until the next frame. a window that hasnt been asked to repaint
 // in the last 100ms = one of those, its copy goes out right away. steady per frame repaints still get held
-// (skipping all of them was the old fix, cost ~10fps). a held copy whose surface got remade gets repainted, not dropped
-
-namespace {
+// (letting all of them through costs ~10fps). a held copy whose surface got remade gets repainted, not dropped
 
 using fnRegionCopy = void*(__thiscall*)(void* self, const void* other);
 using fnRegionDtor = void(__thiscall*)(void* self);
-using fnRegionAdd  = void*(__thiscall*)(void* self, const void* other);
-using fnGuard      = void(__cdecl*)(void** ptr);
-using fnWidgetGet  = void*(__thiscall*)(const void* widget);
-fnRegionCopy QRegion_copy = nullptr;
-fnRegionDtor QRegion_dtor = nullptr;
-fnRegionAdd  QRegion_add  = nullptr;
-fnGuard      QMetaObject_addGuard = nullptr, QMetaObject_removeGuard = nullptr;
-fnWidgetGet  QWidget_window = nullptr, QWidget_windowSurface = nullptr;
+using fnRegionAdd = void*(__thiscall*)(void* self, const void* other);
+using fnGuard = void(__cdecl*)(void** ptr);
+using fnWidgetGet = void*(__thiscall*)(const void* widget);
+static fnRegionCopy QRegion_copy = nullptr;
+static fnRegionDtor QRegion_dtor = nullptr;
+static fnRegionAdd QRegion_add = nullptr;
+static fnGuard QMetaObject_addGuard = nullptr, QMetaObject_removeGuard = nullptr;
+static fnWidgetGet QWidget_window = nullptr, QWidget_windowSurface = nullptr;
 
-SafetyHookInline g_flushHook, g_devicePresentHook, g_swapChainPresentHook, g_getDCHook, g_releaseDCHook;
-SafetyHookInline g_beginPaintHook, g_endPaintHook;
+static SafetyHookInline g_flushHook, g_devicePresentHook, g_swapChainPresentHook, g_getDCHook, g_releaseDCHook;
+static SafetyHookInline g_beginPaintHook, g_endPaintHook;
 
 using fnWidgetUpdate = void(__thiscall*)(void* widget);
-fnWidgetUpdate QWidget_update = nullptr;
+static fnWidgetUpdate QWidget_update = nullptr;
 
 using fnWinId = HWND(__thiscall*)(const void* widget);
-fnWinId QWidget_winId = nullptr;
+static fnWinId QWidget_winId = nullptr;
 
 struct KeptDC
 {
     HWND wnd;
-    HDC  dc;
+    HDC dc;
 };
-KeptDC g_keptDCs[32];
-int    g_keptCount = 0;
-bool   g_inFlush   = false;
+static KeptDC g_keptDCs[32];
+static int g_keptCount = 0;
+static bool g_inFlush = false;
 
-void ReleaseKeptDCs()
+static void ReleaseKeptDCs()
 {
     for (int i = 0; i < g_keptCount; ++i)
         if (WindowFromDC(g_keptDCs[i].dc) == g_keptDCs[i].wnd)
@@ -67,7 +66,7 @@ void ReleaseKeptDCs()
 }
 
 // getDC/releaseDC are QPaintDevice virtuals, so "this" is the QPaintDevice part of the widget (widget + 8)
-HDC __fastcall hkGetDC(const void* paintDevice, void* /*edx*/)
+static HDC __fastcall hkGetDC(const void* paintDevice, void* /*edx*/)
 {
     if (!g_inFlush || !Opt::keepWindowDC)
         return g_getDCHook.thiscall<HDC>(paintDevice);
@@ -87,7 +86,7 @@ HDC __fastcall hkGetDC(const void* paintDevice, void* /*edx*/)
     return dc;
 }
 
-void __fastcall hkReleaseDC(const void* paintDevice, void* /*edx*/, HDC dc)
+static void __fastcall hkReleaseDC(const void* paintDevice, void* /*edx*/, HDC dc)
 {
     if (g_inFlush)
         for (int i = 0; i < g_keptCount; ++i)
@@ -98,30 +97,30 @@ void __fastcall hkReleaseDC(const void* paintDevice, void* /*edx*/, HDC dc)
 
 struct PendingFlush
 {
-    void*         surface;
-    void*         widget; // guarded, Qt nulls it if the widget gets destroyed
+    void* surface;
+    void* widget; // guarded, Qt nulls it if the widget gets destroyed
     unsigned char region[16];
-    int           offset[2];
-    double        since;
+    int offset[2];
+    double since;
 };
-std::vector<PendingFlush*> g_pending;
-bool          g_runningPending = false;
-int           g_urgentPaint    = 0; // inside a rare (expose / resize) WM_PAINT on the main thread
-DWORD         g_mainThread   = 0;
-double        g_lastPresent  = -1.0;
-double        g_lastUiFlush  = -1.0;
-HWND          g_deferTimerWnd = nullptr;
-bool          g_deferTimerArmed = false;
-LARGE_INTEGER g_freq = {};
+static std::vector<PendingFlush*> g_pending;
+static bool g_runningPending = false;
+static int g_urgentPaint = 0; // inside a rare (expose / resize) WM_PAINT on the main thread
+static DWORD g_mainThread = 0;
+static double g_lastPresent = -1.0;
+static double g_lastUiFlush = -1.0;
+static HWND g_deferTimerWnd = nullptr;
+static bool g_deferTimerArmed = false;
+static LARGE_INTEGER g_freq = {};
 
-double Now()
+static double Now()
 {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return double(t.QuadPart) / double(g_freq.QuadPart);
 }
 
-void Flush(void* surface, void* widget, const void* region, const void* offset)
+static void Flush(void* surface, void* widget, const void* region, const void* offset)
 {
     if (!Opt::keepWindowDC && g_keptCount)
         ReleaseKeptDCs(); // option got turned off
@@ -130,12 +129,12 @@ void Flush(void* surface, void* widget, const void* region, const void* offset)
     g_inFlush = false;
 }
 
-void RunPending()
+static void RunPending()
 {
     if (g_pending.empty() || g_runningPending)
         return;
     g_runningPending = true;
-    g_lastUiFlush    = Now();
+    g_lastUiFlush = Now();
     std::vector<PendingFlush*> list;
     list.swap(g_pending);
     for (PendingFlush* p : list)
@@ -155,14 +154,14 @@ void RunPending()
 }
 
 // playing back with the cap on = how long held flushes wait, 0 = no cap
-double CapInterval()
+static double CapInterval()
 {
     if (!Opt::uiPlaybackCap || Opt::uiPlaybackCapHz <= 0 || !SfmPlaying())
         return 0.0;
     return 1.0 / Opt::uiPlaybackCapHz;
 }
 
-LRESULT CALLBACK DeferTimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+static LRESULT CALLBACK DeferTimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_TIMER)
     {
@@ -179,24 +178,24 @@ LRESULT CALLBACK DeferTimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ArmDeferTimer()
+static void ArmDeferTimer()
 {
     if (!g_deferTimerWnd)
     {
-        WNDCLASSW wc     = {};
-        wc.lpfnWndProc   = DeferTimerProc;
-        wc.hInstance     = GetModuleHandleW(nullptr);
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = DeferTimerProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
         wc.lpszClassName = L"optifilm_deferFlush";
         RegisterClassW(&wc);
         g_deferTimerWnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
                                           wc.hInstance, nullptr);
     }
-    // its a repeating 10ms timer, setting it again every flush was just extra window manager calls
+    // repeating 10ms timer, set once (setting it again every flush = extra window manager calls)
     if (g_deferTimerWnd && !g_deferTimerArmed)
         g_deferTimerArmed = SetTimer(g_deferTimerWnd, 1, 10, nullptr) != 0;
 }
 
-bool DeferFlush(void* surface, void* widget, const void* region, const void* offset)
+static bool DeferFlush(void* surface, void* widget, const void* region, const void* offset)
 {
     if (!Opt::deferScreenFlush || g_runningPending || (g_urgentPaint & 0xFFFF) || !widget || !region || !offset ||
         GetCurrentThreadId() != g_mainThread || Now() - g_lastPresent > 0.1)
@@ -221,7 +220,7 @@ bool DeferFlush(void* surface, void* widget, const void* region, const void* off
     return true;
 }
 
-void __fastcall hkFlush(void* surface, void* /*edx*/, void* widget, const void* region, const void* offset)
+static void __fastcall hkFlush(void* surface, void* /*edx*/, void* widget, const void* region, const void* offset)
 {
     if (!DeferFlush(surface, widget, region, offset))
         Flush(surface, widget, region, offset);
@@ -230,14 +229,14 @@ void __fastcall hkFlush(void* surface, void* /*edx*/, void* widget, const void* 
 // per window: when windows last asked it to repaint
 struct PaintSeen
 {
-    HWND   wnd;
+    HWND wnd;
     double last;
 };
-PaintSeen g_paintSeen[64];
-int       g_paintSeenCount = 0;
+static PaintSeen g_paintSeen[64];
+static int g_paintSeenCount = 0;
 
 // low 16 bits = rare paints in progress, high bits = steady ones, so EndPaint can undo the right one
-HDC __stdcall hkBeginPaint(HWND wnd, PAINTSTRUCT* ps)
+static HDC __stdcall hkBeginPaint(HWND wnd, PAINTSTRUCT* ps)
 {
     if (GetCurrentThreadId() == g_mainThread)
     {
@@ -265,7 +264,7 @@ HDC __stdcall hkBeginPaint(HWND wnd, PAINTSTRUCT* ps)
     return g_beginPaintHook.stdcall<HDC>(wnd, ps);
 }
 
-BOOL __stdcall hkEndPaint(HWND wnd, const PAINTSTRUCT* ps)
+static BOOL __stdcall hkEndPaint(HWND wnd, const PAINTSTRUCT* ps)
 {
     const BOOL r = g_endPaintHook.stdcall<BOOL>(wnd, ps);
     if (GetCurrentThreadId() == g_mainThread)
@@ -280,7 +279,7 @@ BOOL __stdcall hkEndPaint(HWND wnd, const PAINTSTRUCT* ps)
 }
 
 // run held flushes before each Present
-void BeforePresent()
+static void BeforePresent()
 {
     if (GetCurrentThreadId() != g_mainThread)
         return;
@@ -290,39 +289,21 @@ void BeforePresent()
     g_lastPresent = Now();
 }
 
-HWND g_deviceWnd = nullptr; // swap chain 0's window, where a Present without a window override goes
+static HWND g_deviceWnd = nullptr; // swap chain 0's window, where a Present without a window override goes
 
-HWND ChainWindow(IDirect3DSwapChain9* chain)
+static HWND ChainWindow(IDirect3DSwapChain9* chain)
 {
     D3DPRESENT_PARAMETERS pp = {};
     return chain && SUCCEEDED(chain->GetPresentParameters(&pp)) ? pp.hDeviceWindow : nullptr;
 }
 
 // drops the presents nobody can see
-bool SkipPresent(HWND target)
+static bool SkipPresent(HWND target)
 {
-    //static HWND seen[8] = {};
-    //static int  seenCount = 0;
-    if (!target)
-        return false;
-    const bool visible = IsWindowVisible(target) != FALSE;
-    //bool       known   = false;
-    //for (int i = 0; i < seenCount; ++i)
-    //    known |= seen[i] == target;
-    //if (!known && seenCount < 8)
-    //{
-    //    seen[seenCount++] = target;
-    //    char cls[128]     = "?";
-    //    GetClassNameA(target, cls, sizeof(cls));
-    //    RECT rc = {};
-    //    GetClientRect(target, &rc);
-    //    LOG("presents go to window %p (%s) %s %dx%d\n", target, cls, visible ? "visible" : "hidden",
-    //        int(rc.right - rc.left), int(rc.bottom - rc.top));
-    //}
-    return Opt::skipHiddenPresent && !visible;
+    return Opt::skipHiddenPresent && target && !IsWindowVisible(target);
 }
 
-HRESULT __stdcall hkDevicePresent(void* device, const RECT* src, const RECT* dst, HWND wnd, const void* dirty)
+static HRESULT __stdcall hkDevicePresent(void* device, const RECT* src, const RECT* dst, HWND wnd, const void* dirty)
 {
     BeforePresent();
     if (SkipPresent(wnd ? wnd : g_deviceWnd))
@@ -330,8 +311,8 @@ HRESULT __stdcall hkDevicePresent(void* device, const RECT* src, const RECT* dst
     return g_devicePresentHook.stdcall<HRESULT>(device, src, dst, wnd, dirty);
 }
 
-HRESULT __stdcall hkSwapChainPresent(void* chain, const RECT* src, const RECT* dst, HWND wnd, const void* dirty,
-                                     DWORD flags)
+static HRESULT __stdcall hkSwapChainPresent(void* chain, const RECT* src, const RECT* dst, HWND wnd, const void* dirty,
+                                            DWORD flags)
 {
     BeforePresent();
     if (SkipPresent(wnd ? wnd : ChainWindow(static_cast<IDirect3DSwapChain9*>(chain))))
@@ -341,15 +322,15 @@ HRESULT __stdcall hkSwapChainPresent(void* chain, const RECT* src, const RECT* d
 
 // hook D3D9 Present (device + swap chain) on SFM's own device
 // nothing gets deferred until a Present comes through, so its fine if this runs a bit later
-void HookPresent(IDirect3DDevice9* dev)
+static void HookPresent(IDirect3DDevice9* dev)
 {
     void* devicePresent = (*reinterpret_cast<void***>(dev))[17];
-    void* chainPresent  = nullptr;
+    void* chainPresent = nullptr;
     IDirect3DSwapChain9* chain = nullptr;
     if (SUCCEEDED(dev->GetSwapChain(0, &chain)))
     {
         chainPresent = (*reinterpret_cast<void***>(chain))[3];
-        g_deviceWnd  = ChainWindow(chain);
+        g_deviceWnd = ChainWindow(chain);
         chain->Release();
     }
     if (!g_deviceWnd)
@@ -370,20 +351,18 @@ void HookPresent(IDirect3DDevice9* dev)
     LOG("screen flush deferral: Present hook %s\n", g_devicePresentHook ? "installed" : "failed");
 }
 
-} // namespace
-
 bool InstallScreenFlushDeferral()
 {
     g_mainThread = GetCurrentThreadId();
     QueryPerformanceFrequency(&g_freq);
-    HMODULE qtGui  = GetModuleHandleA("QtGui4.dll");
+    HMODULE qtGui = GetModuleHandleA("QtGui4.dll");
     HMODULE qtCore = GetModuleHandleA("QtCore4.dll");
     if (!qtGui || !qtCore)
         return false;
-    QRegion_copy          = reinterpret_cast<fnRegionCopy>(GetProcAddress(qtGui, "??0QRegion@@QAE@ABV0@@Z"));
-    QRegion_dtor          = reinterpret_cast<fnRegionDtor>(GetProcAddress(qtGui, "??1QRegion@@QAE@XZ"));
-    QRegion_add           = reinterpret_cast<fnRegionAdd>(GetProcAddress(qtGui, "??YQRegion@@QAEAAV0@ABV0@@Z"));
-    QWidget_window        = reinterpret_cast<fnWidgetGet>(GetProcAddress(qtGui, "?window@QWidget@@QBEPAV1@XZ"));
+    QRegion_copy = reinterpret_cast<fnRegionCopy>(GetProcAddress(qtGui, "??0QRegion@@QAE@ABV0@@Z"));
+    QRegion_dtor = reinterpret_cast<fnRegionDtor>(GetProcAddress(qtGui, "??1QRegion@@QAE@XZ"));
+    QRegion_add = reinterpret_cast<fnRegionAdd>(GetProcAddress(qtGui, "??YQRegion@@QAEAAV0@ABV0@@Z"));
+    QWidget_window = reinterpret_cast<fnWidgetGet>(GetProcAddress(qtGui, "?window@QWidget@@QBEPAV1@XZ"));
     QWidget_windowSurface = reinterpret_cast<fnWidgetGet>(
         GetProcAddress(qtGui, "?windowSurface@QWidget@@QBEPAVQWindowSurface@@XZ"));
     QMetaObject_addGuard =
@@ -406,11 +385,11 @@ bool InstallScreenFlushDeferral()
     // Present hooks may get made later, empty ones are skipped
     // kept DCs, Qt's own getDC/releaseDC, only touched while one of our flushes runs
     QWidget_winId = reinterpret_cast<fnWinId>(GetProcAddress(qtGui, "?winId@QWidget@@QBEPAUHWND__@@XZ"));
-    void* getDC     = GetProcAddress(qtGui, "?getDC@QWidget@@UBEPAUHDC__@@XZ");
+    void* getDC = GetProcAddress(qtGui, "?getDC@QWidget@@UBEPAUHDC__@@XZ");
     void* releaseDC = GetProcAddress(qtGui, "?releaseDC@QWidget@@UBEXPAUHDC__@@@Z");
     if (QWidget_winId && getDC && releaseDC)
     {
-        g_getDCHook     = safetyhook::create_inline(getDC, reinterpret_cast<void*>(&hkGetDC));
+        g_getDCHook = safetyhook::create_inline(getDC, reinterpret_cast<void*>(&hkGetDC));
         g_releaseDCHook = safetyhook::create_inline(releaseDC, reinterpret_cast<void*>(&hkReleaseDC));
     }
     // flashGuard: windows' repaint requests (BeginPaint/EndPaint), need both or the count never comes back down
@@ -418,11 +397,11 @@ bool InstallScreenFlushDeferral()
     if (HMODULE user32 = GetModuleHandleA("user32.dll"))
     {
         g_beginPaintHook = safetyhook::create_inline(GetProcAddress(user32, "BeginPaint"), reinterpret_cast<void*>(&hkBeginPaint));
-        g_endPaintHook   = safetyhook::create_inline(GetProcAddress(user32, "EndPaint"), reinterpret_cast<void*>(&hkEndPaint));
+        g_endPaintHook = safetyhook::create_inline(GetProcAddress(user32, "EndPaint"), reinterpret_cast<void*>(&hkEndPaint));
         if (!g_beginPaintHook || !g_endPaintHook)
         {
             g_beginPaintHook = {};
-            g_endPaintHook   = {};
+            g_endPaintHook = {};
         }
     }
     atexit([] {

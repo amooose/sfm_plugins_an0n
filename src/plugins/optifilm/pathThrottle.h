@@ -1,5 +1,5 @@
 #pragma once
 
-// opt3 reduce FK lag on IK rigs
+// reduceFKLag: reduce FK lag on IK rigs
 bool InstallPathResampleThrottle();
 void RefreshPathThrottleHook(); // hooked only while Opt::reduceFKLag is on

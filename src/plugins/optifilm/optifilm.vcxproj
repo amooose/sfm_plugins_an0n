@@ -16,13 +16,15 @@
     <ClCompile Include="config.cpp" />
     <ClCompile Include="optifilm.cpp" />
     <ClCompile Include="WarnOverlay.cpp" />
-    <ClCompile Include="graphEditor_Stability.cpp" />
     <ClCompile Include="pythonBridge.cpp" />
     <ClCompile Include="smartKeyDrag.cpp" />
     <ClCompile Include="pathBatch.cpp" />
     <ClCompile Include="repaintFixes.cpp" />
+    <ClCompile Include="playheadRepaint.cpp" />
     <ClCompile Include="cameraMouseFix.cpp" />
     <ClCompile Include="aoHalfRes.cpp" />
+    <ClCompile Include="volumetricSinglePass.cpp" />
+    <ClCompile Include="volumetricCutFix.cpp" />
     <ClCompile Include="pathThrottle.cpp" />
     <ClCompile Include="playbackFps.cpp" />
     <ClCompile Include="attrNameCache.cpp" />
@@ -41,13 +43,15 @@
   <ItemGroup>
     <ClInclude Include="config.h" />
     <ClInclude Include="WarnOverlay.h" />
-    <ClInclude Include="graphEditor_Stability.h" />
     <ClInclude Include="pythonBridge.h" />
     <ClInclude Include="smartKeyDrag.h" />
     <ClInclude Include="pathBatch.h" />
     <ClInclude Include="repaintFixes.h" />
+    <ClInclude Include="playheadRepaint.h" />
     <ClInclude Include="cameraMouseFix.h" />
     <ClInclude Include="aoHalfRes.h" />
+    <ClInclude Include="volumetricSinglePass.h" />
+    <ClInclude Include="volumetricCutFix.h" />
     <ClInclude Include="pathThrottle.h" />
     <ClInclude Include="liveOptions.h" />
     <ClInclude Include="playbackFps.h" />

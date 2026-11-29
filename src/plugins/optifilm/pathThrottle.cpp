@@ -16,23 +16,21 @@
 
 extern uintptr_t ifm_base;
 
-namespace {
-
 constexpr uintptr_t kResampleLogs = 0x3064E0; // __thiscall void (path, float* settings, char keep)  ret 8
 constexpr uintptr_t kDoPaintResampleRet = 0x30729F; // DoPaint's call
 constexpr uintptr_t kPositionResampleRet = 0x306E22; // OnDataModelChanged asking for the path position
 constexpr UINT kQuietMs = 150; // no changes for this long = rebuild
 
 using fnResample = void(__thiscall*)(void* path, void* settings, int keep);
-fnResample oResample = nullptr;
-TrampolineHook g_hook;
+static fnResample oResample = nullptr;
+static TrampolineHook g_hook;
 
-bool g_allowNext = false; // been quiet since the last change, paint requests can rebuild
-HWND g_timerWnd = nullptr;
-bool g_timerArmed = false;
+static bool g_allowNext = false; // been quiet since the last change, paint requests can rebuild
+static HWND g_timerWnd = nullptr;
+static bool g_timerArmed = false;
 
 // viewport is a native window titled "QViewportArea"
-BOOL CALLBACK FindViewport(HWND wnd, LPARAM out)
+static BOOL CALLBACK FindViewport(HWND wnd, LPARAM out)
 {
     char title[32] = {};
     GetWindowTextA(wnd, title, sizeof(title));
@@ -43,7 +41,7 @@ BOOL CALLBACK FindViewport(HWND wnd, LPARAM out)
     return TRUE;
 }
 
-BOOL CALLBACK FindViewportTop(HWND top, LPARAM out)
+static BOOL CALLBACK FindViewportTop(HWND top, LPARAM out)
 {
     DWORD pid = 0;
     GetWindowThreadProcessId(top, &pid);
@@ -53,7 +51,7 @@ BOOL CALLBACK FindViewportTop(HWND top, LPARAM out)
     return TRUE;
 }
 
-LRESULT CALLBACK TimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+static LRESULT CALLBACK TimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_TIMER){
         KillTimer(hwnd, 1);
@@ -67,7 +65,7 @@ LRESULT CALLBACK TimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 }
 
 // restart = a change came in so start the quiet period over
-void ArmQuietTimer(bool restart)
+static void ArmQuietTimer(bool restart)
 {
     if (g_timerArmed && !restart)
         return;
@@ -86,11 +84,11 @@ void ArmQuietTimer(bool restart)
     else {
         g_allowNext = true; // no timer, dont leave the path stale
     }
-    }
+}
 
-void __fastcall hkResample(void* path, void* /*edx*/, void* settings, int keep)
+static void __fastcall hkResample(void* path, void* /*edx*/, void* settings, int keep)
 {
-    const uintptr_t ret  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - ifm_base;
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress()) - ifm_base;
     const bool ours = Opt::reduceFKLag && (ret == kDoPaintResampleRet || ret == kPositionResampleRet);
     if (ours){
         // position request = data just changed, paint requests rebuild once its quiet
@@ -106,8 +104,6 @@ void __fastcall hkResample(void* path, void* /*edx*/, void* settings, int keep)
     }
     oResample(path, settings, keep);
 }
-
-} // namespace
 
 bool InstallPathResampleThrottle()
 {

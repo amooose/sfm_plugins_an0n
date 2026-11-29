@@ -11,7 +11,13 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "optifilm_v1", "src\plugins\
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "sfmprofiler_v1", "src\plugins\sfmprofiler\sfmprofiler.vcxproj", "{7C0BDD49-0C6F-4725-85AF-AEDC6970B6E2}"
 EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "shaderfx_v1", "src\plugins\shaderfx\shaderfx.vcxproj", "{B4E3A1D2-6C2F-4F8E-9A51-3D7E2C9B0F14}"
+EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "optifilm_encoder", "src\plugins\optifilm_encoder\optifilm_encoder.vcxproj", "{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "transformlocks_v1", "src\plugins\transformlocks\transformlocks.vcxproj", "{F9A16126-86A2-49AE-BF63-6BEE2C6C8CB7}"
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "misc_crash_fixes_v1", "src\plugins\misc_crash_fixes\misc_crash_fixes.vcxproj", "{D31D0EFE-1CEF-4737-AFB7-BB363B1B1AD4}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -19,6 +25,10 @@ Global
 		Release|x86 = Release|x86
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B4E3A1D2-6C2F-4F8E-9A51-3D7E2C9B0F14}.Debug|x86.ActiveCfg = Debug|Win32
+		{B4E3A1D2-6C2F-4F8E-9A51-3D7E2C9B0F14}.Debug|x86.Build.0 = Debug|Win32
+		{B4E3A1D2-6C2F-4F8E-9A51-3D7E2C9B0F14}.Release|x86.ActiveCfg = Release|Win32
+		{B4E3A1D2-6C2F-4F8E-9A51-3D7E2C9B0F14}.Release|x86.Build.0 = Release|Win32
 		{5A9789A1-30EE-4100-89D8-CE81B3F06633}.Debug|x86.ActiveCfg = Debug|Win32
 		{5A9789A1-30EE-4100-89D8-CE81B3F06633}.Debug|x86.Build.0 = Debug|Win32
 		{5A9789A1-30EE-4100-89D8-CE81B3F06633}.Release|x86.ActiveCfg = Release|Win32
@@ -39,6 +49,14 @@ Global
 		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Debug|x86.Build.0 = Debug|x64
 		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Release|x86.ActiveCfg = Release|x64
 		{3F6B2C1E-8A4D-4E57-9C2B-6D1A0E7F5B93}.Release|x86.Build.0 = Release|x64
+		{F9A16126-86A2-49AE-BF63-6BEE2C6C8CB7}.Debug|x86.ActiveCfg = Debug|Win32
+		{F9A16126-86A2-49AE-BF63-6BEE2C6C8CB7}.Debug|x86.Build.0 = Debug|Win32
+		{F9A16126-86A2-49AE-BF63-6BEE2C6C8CB7}.Release|x86.ActiveCfg = Release|Win32
+		{F9A16126-86A2-49AE-BF63-6BEE2C6C8CB7}.Release|x86.Build.0 = Release|Win32
+		{D31D0EFE-1CEF-4737-AFB7-BB363B1B1AD4}.Debug|x86.ActiveCfg = Debug|Win32
+		{D31D0EFE-1CEF-4737-AFB7-BB363B1B1AD4}.Debug|x86.Build.0 = Debug|Win32
+		{D31D0EFE-1CEF-4737-AFB7-BB363B1B1AD4}.Release|x86.ActiveCfg = Release|Win32
+		{D31D0EFE-1CEF-4737-AFB7-BB363B1B1AD4}.Release|x86.Build.0 = Release|Win32
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
