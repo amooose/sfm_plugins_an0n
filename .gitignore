@@ -25,3 +25,15 @@ temp
 /Release/optifilm_encoder/Release/encoder.exe
 /src/plugins/sfmprofiler
 /src/plugins/camlog
+/external
+/Release/misc_crash_fixes_v1/Release
+/Release/shaderfx_v1/Release
+/Release/transformlocks_v1/Release
+/Release/transformlocks_v2/Release
+/src/plugins/misc_crash_fixes
+/src/plugins/shaderfx
+/src/plugins/transformlocks
+*.user
+/Release
+/src/plugins/gelab
+/src/plugins/graphfix
