@@ -14,8 +14,14 @@
 
 // ------------------ Handle deferring Qt screen flushes (deferScreenFlush) ------------------
 // Qt blits the UI right after the viewport Present, which makes the CPU sit and wait on the GPU (~6ms a frame)
-// so we hold the flushes and run them right before the next Present instead, GPU is done by then
+// so we hold the flushes and let them go later, when the GPU has caught up
 // skipped if the widget died, timer runs anything still waiting after 20ms
+// flushAfterGpuSync (cfg only, on): they go out at the start of the next engine pass, right after the engine's own
+// wait for the GPU (ForceHardwareSync). they used to go right before the next Present, but in a GPU heavy scene SFM
+// is a full frame ahead by then (GPU still on the last frame + the one just rendered queued behind it), and when
+// windows makes a copy wait for the GPU it waits for all of it = ~150ms hitches + audio breaking up
+// (kernel traces: BitBlt -> cdd SyncGPUAccess -> VidSchFlushDevice). after the sync there's 1 frame queued at most
+// no sync coming in (mat_forcehardwaresync 0) = before the Present like before
 // a widget that flushes again while one is waiting gets merged into it, one GetDC + BitBlt instead of several
 // during playback the held flushes only go out uiPlaybackCapHz times a second, the viewport still presents every frame
 // keepWindowDC: each copy also did GetDC + ReleaseDC, which takes windows' window manager lock that every app shares
@@ -41,6 +47,9 @@ static fnWidgetGet QWidget_window = nullptr, QWidget_windowSurface = nullptr;
 
 static SafetyHookInline g_flushHook, g_devicePresentHook, g_swapChainPresentHook, g_getDCHook, g_releaseDCHook;
 static SafetyHookInline g_beginPaintHook, g_endPaintHook;
+static SafetyHookInline g_gpuSyncHook;
+
+constexpr uintptr_t kGpuSync = 0x162C0; // shaderapidx9 CShaderAPIDx8::ForceHardwareSync, __thiscall void ()
 
 using fnWidgetUpdate = void(__thiscall*)(void* widget);
 static fnWidgetUpdate QWidget_update = nullptr;
@@ -109,6 +118,7 @@ static int g_urgentPaint = 0; // inside a rare (expose / resize) WM_PAINT on the
 static DWORD g_mainThread = 0;
 static double g_lastPresent = -1.0;
 static double g_lastUiFlush = -1.0;
+static double g_lastGpuSync = -1.0;
 static HWND g_deferTimerWnd = nullptr;
 static bool g_deferTimerArmed = false;
 static LARGE_INTEGER g_freq = {};
@@ -278,14 +288,30 @@ static BOOL __stdcall hkEndPaint(HWND wnd, const PAINTSTRUCT* ps)
     return r;
 }
 
-// run held flushes before each Present
+static void RunPendingCapped()
+{
+    const double cap = CapInterval();
+    if (cap <= 0.0 || Now() - g_lastUiFlush >= cap)
+        RunPending();
+}
+
+// held flushes go out here, the engine just waited for the GPU
+static void __fastcall hkGpuSync(void* shaderApi, void* /*edx*/)
+{
+    g_gpuSyncHook.thiscall<void>(shaderApi);
+    if (GetCurrentThreadId() != g_mainThread)
+        return;
+    g_lastGpuSync = Now();
+    RunPendingCapped();
+}
+
+// run held flushes before each Present, unless the GPU sync is doing it
 static void BeforePresent()
 {
     if (GetCurrentThreadId() != g_mainThread)
         return;
-    const double cap = CapInterval();
-    if (cap <= 0.0 || Now() - g_lastUiFlush >= cap)
-        RunPending();
+    if (!g_gpuSyncHook.enabled() || Now() - g_lastGpuSync > 0.25)
+        RunPendingCapped();
     g_lastPresent = Now();
 }
 
@@ -349,6 +375,17 @@ static void HookPresent(IDirect3DDevice9* dev)
         Switch(g_swapChainPresentHook, false);
     }
     LOG("screen flush deferral: Present hook %s\n", g_devicePresentHook ? "installed" : "failed");
+
+    // mov eax,[cvar]; cmp dword ptr [eax+30h],0; push esi; mov esi,ecx; jz
+    static const unsigned char kSyncPrologue[] = {0x83, 0x78, 0x30, 0x00, 0x56, 0x8B, 0xF1, 0x0F, 0x84};
+    HMODULE shaderApi = GetModuleHandleA("shaderapidx9.dll");
+    unsigned char* sync = shaderApi ? reinterpret_cast<unsigned char*>(shaderApi) + kGpuSync : nullptr;
+    if (sync && sync[0] == 0xA1 && std::memcmp(sync + 5, kSyncPrologue, sizeof(kSyncPrologue)) == 0)
+    {
+        g_gpuSyncHook = safetyhook::create_inline(sync, reinterpret_cast<void*>(&hkGpuSync));
+        Switch(g_gpuSyncHook, Opt::deferScreenFlush && Opt::flushAfterGpuSync);
+    }
+    LOG("screen flush deferral: GPU sync hook %s\n", g_gpuSyncHook ? "installed" : "not installed, flushes go before the Present");
 }
 
 bool InstallScreenFlushDeferral()
@@ -412,6 +449,7 @@ bool InstallScreenFlushDeferral()
         ForgetIfTargetUnloaded(g_flushHook);
         ForgetIfTargetUnloaded(g_devicePresentHook);
         ForgetIfTargetUnloaded(g_swapChainPresentHook);
+        ForgetIfTargetUnloaded(g_gpuSyncHook);
     });
     WhenSfmDeviceReady(&HookPresent);
     LOG("screen flush deferral installed (now %s)\n", Opt::deferScreenFlush ? "ON" : "OFF");
@@ -438,5 +476,6 @@ void RefreshScreenFlushHooks()
     const bool present = Opt::deferScreenFlush || Opt::skipHiddenPresent;
     Switch(g_devicePresentHook, present);
     Switch(g_swapChainPresentHook, present);
+    Switch(g_gpuSyncHook, Opt::deferScreenFlush && Opt::flushAfterGpuSync);
 }
 // -----------------------------------------------------------------------------

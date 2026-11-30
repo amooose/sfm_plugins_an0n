@@ -191,22 +191,47 @@ struct VolShaders
 };
 static VolShaders g_shaders;
 
+// compiling the 4 variants takes ~1s (timed), on the main thread that was a freeze the first time a volumetric
+// light got drawn. so it runs on its own thread as soon as the option is on (boot), needs no device
+// the shader objects get made on the main thread at the first draw after that, long before a light shows up
+static std::vector<DWORD> g_vsCode, g_psCode[4];
+static HANDLE g_compileThread = nullptr;
+static volatile LONG g_compiled = 0; // 1 = done, 2 = failed
+
+static DWORD WINAPI CompileThread(void*)
+{
+    static const Macro defs[4][3] = {{{nullptr, nullptr}},
+                                     {{"SHADOWS", "1"}, {nullptr, nullptr}},
+                                     {{"UBER", "1"}, {nullptr, nullptr}},
+                                     {{"SHADOWS", "1"}, {"UBER", "1"}, {nullptr, nullptr}}};
+    bool ok = Compile(kVS, "vs_3_0", nullptr, g_vsCode);
+    for (int v = 0; v < 4 && ok; ++v)
+        ok = Compile(kPS, "ps_3_0", defs[v], g_psCode[v]);
+    InterlockedExchange(&g_compiled, ok ? 1 : 2);
+    return 0;
+}
+
+static void StartCompile()
+{
+    if (!g_compileThread)
+        g_compileThread = CreateThread(nullptr, 0, CompileThread, nullptr, 0, nullptr);
+}
+
 static bool InitShaders(IDirect3DDevice9* dev)
 {
     if (g_shaders.device == dev)
         return g_shaders.ok;
     g_shaders.device = dev;
-    std::vector<DWORD> code;
+    // not done yet (light on screen right at boot / option just got turned on) = wait for it here
+    StartCompile();
+    if (g_compileThread)
+        WaitForSingleObject(g_compileThread, INFINITE);
     static const D3DVERTEXELEMENT9 elems[] = {{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
                                               D3DDECL_END()};
-    g_shaders.ok = Compile(kVS, "vs_3_0", nullptr, code) && SUCCEEDED(dev->CreateVertexShader(code.data(), &g_shaders.vs)) &&
+    g_shaders.ok = g_compiled == 1 && SUCCEEDED(dev->CreateVertexShader(g_vsCode.data(), &g_shaders.vs)) &&
                    SUCCEEDED(dev->CreateVertexDeclaration(elems, &g_shaders.decl));
-    static const Macro defs[4][3] = {{{nullptr, nullptr}},
-                                     {{"SHADOWS", "1"}, {nullptr, nullptr}},
-                                     {{"UBER", "1"}, {nullptr, nullptr}},
-                                     {{"SHADOWS", "1"}, {"UBER", "1"}, {nullptr, nullptr}}};
     for (int v = 0; v < 4 && g_shaders.ok; ++v)
-        g_shaders.ok = Compile(kPS, "ps_3_0", defs[v], code) && SUCCEEDED(dev->CreatePixelShader(code.data(), &g_shaders.ps[v]));
+        g_shaders.ok = SUCCEEDED(dev->CreatePixelShader(g_psCode[v].data(), &g_shaders.ps[v]));
     LOG("volumetrics in one pass: shaders %s\n", g_shaders.ok ? "ready" : "failed, SFM draws them itself");
     return g_shaders.ok;
 }
@@ -584,6 +609,9 @@ static bool SinglePass(IDirect3DDevice9* dev, int kind, INT base, UINT minIndex,
 static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts,
                                        UINT startIndex, UINT primCount)
 {
+    // shader objects as soon as the compile is through, so the driver has them early too
+    if (g_shaders.device != dev && g_compiled && Opt::volumetricSinglePass)
+        InitShaders(dev);
     // lightshafts = a list of quads: 4 vertices + 2 triangles per slice
     if (Opt::volumetricSinglePass && type == D3DPT_TRIANGLELIST && numVerts >= 8 && numVerts % 4 == 0 &&
         primCount * 2 == numVerts && numVerts <= 4 * 1024)
@@ -633,6 +661,8 @@ bool InstallVolumetricSinglePass()
 // off = SFM's own depth buffers go back in and the device hooks come out (main thread, same as the draws)
 void RefreshVolumetricSinglePassHooks()
 {
+    if (Opt::volumetricSinglePass)
+        StartCompile();
     if (!Opt::volumetricSinglePass)
         ReleaseSwaps(GetSfmDevice());
     else if (g_drawHook && !g_drawHook.enabled())

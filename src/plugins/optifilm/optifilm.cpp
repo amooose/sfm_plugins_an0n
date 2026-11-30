@@ -375,11 +375,12 @@ static void ReadOptions(Config& cfg)
     Opt::batchMotionPath = cfg.GetBool("batchMotionPath");
     Opt::deferScreenFlush = cfg.GetBool("deferScreenFlush", true);
     Opt::flashGuard = IsWindows11(); // part of deferScreenFlush on win11, not a setting
+    Opt::flushAfterGpuSync = cfg.GetBool("flushAfterGpuSync", true); // cfg only, 0 = right before the Present like it used to
     Opt::pathPulseLimit = cfg.GetBool("pathPulseLimit");
     Opt::pathPulseHz = cfg.GetInt("pathPulseHz", 30);
     Opt::editorRepaintFix = cfg.GetBool("editorRepaintFix");
     Opt::viewportPaintDedupe = cfg.GetBool("viewportPaintDedupe", true);
-    Opt::cameraMouseFix = cfg.GetBool("cameraMouseFix", true);
+    Opt::cameraMouseFix = cfg.GetBool("cameraMouseFix", false);
     Opt::aoHalfRes = cfg.GetBool("aoHalfRes", true);
     Opt::aoHalfResRaw = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes;
     Opt::aoTemporalPercent = float(atof(cfg.GetString("aoTemporalPercent", "2.0")));
@@ -405,7 +406,7 @@ static void ReadOptions(Config& cfg)
     Opt::externalPngEncoder = cfg.GetBool("externalPngEncoder", true);
     Opt::warnOverlay = cfg.GetBool("warnOverlay", true);
     Opt::avgFpsCounter = cfg.GetBool("avgFpsCounter", true);
-    Opt::volumetricSinglePass = cfg.GetBool("volumetricSinglePass", false);
+    Opt::volumetricSinglePass = cfg.GetBool("volumetricSinglePass", true);
     Opt::playheadRepaintTrim = cfg.GetBool("playheadRepaintTrim", true);
     Opt::volumetricCutFix = cfg.GetBool("volumetricCutFix", true);
 }
@@ -452,7 +453,7 @@ extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
 // ------------------ Handle the 1ms timer resolution (timerResolution1ms) ------------------
 // SFM's loop sleeps/waits on timers, how fast those wake up depends on the windows timer resolution
 // windows only goes to 1ms if some app asks for it (browsers, discord...), otherwise ~15.6ms
-// so SFM's pacing changed depending on what else was open, now we ask for 1ms ourselve
+// so SFM's pacing changed depending on what else was open, now we ask for 1ms ourselves
 static void ApplyTimerResolution()
 {
     static bool active = false;
@@ -577,7 +578,6 @@ static bool g_f6AllOn = true; // false = F6 turned everything off, the cfg value
 // every feature installs at boot, then this takes out every hook whose option(s) are off and puts back the ones
 // that are on, so a setting turned off in Settings leaves SFM's original code, no restart
 // boot, Settings (Optifilm_ApplyConfig) and F6 all end up here, all on SFM's main thread
-// -----------------------------------------------------------------------------
 static UINT_PTR g_f6Timer = 0;
 static void CALLBACK F6Timer(HWND, UINT, UINT_PTR, DWORD);
 

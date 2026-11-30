@@ -28,7 +28,7 @@ def _of_main():
     OPTIONS = [
         ('#', 'Viewport and frame rate', ''),
         ('deferScreenFlush', 'Smoother frames (screen copy deferral)',
-         "Holds Qt's screen copies until just before the next viewport frame, so CPU and GPU work in parallel. "
+         "Holds Qt's screen copies until the GPU has caught up, so CPU and GPU work in parallel and a busy GPU can't stall the UI. "
          "Can possibly cause the viewport to feel smoother."),
         ('uiPlaybackCap', 'Cap UI redraws during playback',
          "While playing back, the panels around the viewport (timeline, graph editor...) are re-drawn way more than necessary. "
@@ -46,7 +46,7 @@ def _of_main():
          "Drops extra viewport repaints that would only show the same rendered frame again."),
         ('editorRepaintFix', 'Viewport repaint fix',
          "Stops the whole viewport editor from repainting every frame just to refresh the camera button."),
-        ('skipHiddenPresent', 'Skip presents to the hidden engine window (experimental)',
+        ('skipHiddenPresent', 'Skip presents to the hidden engine window',
          "The viewport you see is presented by SFM's own paint. The engine also presents every frame to a window SFM keeps hidden. "
          "This skips those, so the GPU and Windows only handle the frame you actually see."),
         ('keepWindowDC', 'Fewer window manager calls (experimental)',
@@ -66,7 +66,8 @@ def _of_main():
          "Fewer calls that other open apps can slow down."),
         ('#', 'Rigs and motion paths', ''),
         ('reduceFKLag', 'Smooth FK posing on IK rigs',
-         "Postpones motion path rebuilds while you drag a control; the path updates once you stop."),
+         "Moving a control rebuilds its whole motion path on every mouse move, that is what makes FK posing on IK rigs lag. "
+         "This makes each rebuild a lot faster, the path looks and updates the same as before."),
         ('attrNameCache', 'Faster attribute lookups (~+5fps)',
          "Remembers the internal id for attribute names SFM looks up every frame (position, transform...) instead of re-hashing the name each time."),
         ('fastExprParse', 'Faster rig expressions (~+15fps)',
@@ -92,8 +93,7 @@ def _of_main():
         ('volumetricCutFix', 'No volumetric flash on shot cuts',
          "SFM keeps the previous shot's light alive for a few frames after a cut and still draws its volumetric, "
          "so the first frame of the next shot comes out brighter in playback and exports. This only draws volumetrics of lights SFM is using this frame."),
-        ('volumetricSinglePass', 'Volumetric lights in one pass (READ)',
-         "Only enable this if your session has multiple overlapping volumetric lights! Otherwise for simple scenes with one or no volumetric lights, this will LOWER performance! "
+        ('volumetricSinglePass', 'Volumetric lights in one pass',
          "SFM draws every volumetric light as 64 slices blended into the image one by one, the main cost of exports with volumetrics. "
          "This draws each light in one pass with the same planes, textures and math. Viewport and exports."),
         ('#', 'Graph editor and timeline', ''),
@@ -103,7 +103,7 @@ def _of_main():
         ('smartKeyDrag_minMs', 'Minimum ms between drag updates', ''),
         ('timelineFPSBoost', 'Faster timeline drawing (~+10fps or more)',
          "Skips the costly timeline number centering (numbers become right-aligned) and stops lower timestrip redraws."),
-        ('playheadRepaintTrim', 'Timeline playhead only repaints itself (experimental)',
+        ('playheadRepaintTrim', 'Timeline playhead only repaints itself',
          "When the playhead moves, SFM redraws the whole width of the timeline (clips, film strip, motion editor, graph editor curves...) every frame. "
          "This only redraws the thin strips where the playhead was and where it is now. Same picture, less drawing during playback."),
         ('#', 'Export', ''),

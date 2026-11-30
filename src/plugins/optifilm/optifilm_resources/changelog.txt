@@ -4,7 +4,7 @@ fontsize=14
 **Avg FPS counter** in the status bar during playback, resets when you pause.
 
 **Viewport and frame rate**
-	**Smoother frames**: Screen copies wait for the next viewport frame, so CPU and GPU work at the same time.
+	**Smoother frames**: Screen copies wait until the GPU has caught up, so CPU and GPU work at the same time. No more hitches and audio stutter in GPU heavy scenes (lots of volumetric lights).
 	**Cap UI redraws during playback**: Panels around the viewport redraw less often while playing. The viewport stays at full speed.
 	**Cap Element Viewer redraws during playback**: The Element Viewer no longer redraws every row on every frame.
 	**Cap animation set editor slider redraws during playback**: Control sliders no longer redraw on every value change while playing.
@@ -20,7 +20,7 @@ fontsize=14
 	**Cache display queries**: Fewer Windows calls every frame.
 
 **Rigs and motion paths**
-	**Smooth FK posing on IK rigs**: Motion paths rebuild once you stop dragging, not on every mouse move. No more green path glitches from the old version.
+	**Smooth FK posing on IK rigs**: Motion paths rebuild a lot faster while you move a control, and look and update the same as in SFM without the plugin. No more green path glitches from the old version.
 	**Faster attribute lookups**: Remembers attribute names SFM looks up every frame.
 	**Faster rig expressions**: Faster formula reading for rigs and flex rules.
 	**Fast motion path drawing**: The green dots draw in a few batched calls instead of thousands.
@@ -31,7 +31,7 @@ fontsize=14
 
 **Volumetric lights**
 	**No volumetric flash on shot cuts**: The first frame after a cut no longer comes out brighter in playback and exports.
-	**Volumetric lights in one pass** (experimental, off by default): Each volumetric light is drawn in one pass instead of 64 blended slices. Much faster playback and exports with volumetrics.
+	**Volumetric lights in one pass** (experimental): Each volumetric light is drawn in one pass instead of 64 blended slices. Much faster playback and exports with volumetrics.
 
 **Graph editor and timeline**
 	**Faster graph editor key drag**: Only the newest mouse position is applied, way less lag while dragging keys.
@@ -44,7 +44,7 @@ fontsize=14
 	**Fast PNG compression**: Much faster to write, bigger files, same image quality.
 
 **Camera**
-	**Camera uses mouse raw input**: High polling rate mice no longer make the camera jump.
+	**Camera uses mouse raw input** (off by default): High polling rate mice no longer make the camera jump.
 	**Camera FOV in sync with movement**: No more stutter when moving and zooming the camera at once.
 
 **Stability and misc**
