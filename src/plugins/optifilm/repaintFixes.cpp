@@ -414,6 +414,115 @@ bool InstallControlSliderCap()
 }
 // -----------------------------------------------------------------------------
 
+// ------------------ Handle the animation set editor lock column repainting every frame (lockColumnRepaintFix) ------------------
+// the animation set editor listens for transforms changing, and for every one that does it tells the control tree
+// the lock cell of that control + of every group above it changed. in playback every animated transform changes
+// every frame, so with a rig expanded that's hundreds of 18x20 repaint requests a second, and the box around them
+// (a strip as tall as the whole panel) gets copied to the screen every time the UI flushes: ~1.5ms each, and
+// most of the copies that stall
+// the lock cell only shows the lock state (checked / partly / not), so we ask the model what it would show and
+// only pass the change on when that's different from last time, plus once a second just in case
+// lock / unlock clicks go through the same function and change the state, so they repaint like before
+
+constexpr uintptr_t kLockCellChanged = 0x07E980; // CQAnimationSetControlModel, __thiscall (model, const QModelIndex*): dataChanged up the tree
+constexpr int kLockColumn = 1;
+constexpr int kCheckStateRole = 10;
+constexpr int kModelParent = 12, kModelData = 16; // QAbstractItemModel vtable slots
+
+struct ModelIndex // QModelIndex
+{
+    int row, column;
+    void* item;
+    void* model;
+};
+struct Variant // QVariant: 8 bytes of data, then the type in the low 30 bits
+{
+    unsigned char data[8];
+    uint32_t type;
+    uint32_t pad;
+};
+struct LockCell
+{
+    uint32_t state;
+    DWORD tick;
+};
+
+using fnDataChanged = void(__thiscall*)(void* model, const ModelIndex* from, const ModelIndex* to);
+using fnModelParent = ModelIndex*(__thiscall*)(void* model, ModelIndex* out, const ModelIndex* child);
+using fnModelData = Variant*(__thiscall*)(void* model, Variant* out, const ModelIndex* index, int role);
+using fnVariantToInt = int(__thiscall*)(const Variant* v, bool* ok);
+using fnVariantDtor = void(__thiscall*)(Variant* v);
+static fnDataChanged QAbstractItemModel_dataChanged = nullptr;
+static fnVariantToInt QVariant_toInt = nullptr;
+static fnVariantDtor QVariant_dtor = nullptr;
+
+static SafetyHookInline g_lockCellHook;
+static std::map<void*, LockCell> g_lockCells; // tree item -> what its lock cell last showed
+
+// what the lock cell shows right now, nothing to show (no lock box on that row) is its own state
+static uint32_t LockCellState(void* model, const ModelIndex* index)
+{
+    Variant v = {};
+    (*reinterpret_cast<fnModelData**>(model))[kModelData](model, &v, index, kCheckStateRole);
+    const uint32_t state = ((v.type & 0x3FFFFFFF) << 8) ^ uint32_t(QVariant_toInt(&v, nullptr));
+    QVariant_dtor(&v);
+    return state;
+}
+
+static const ModelIndex* __fastcall hkLockCellChanged(void* model, void* /*edx*/, const ModelIndex* index)
+{
+    if (!Opt::lockColumnRepaintFix || index->column != kLockColumn)
+        return g_lockCellHook.thiscall<const ModelIndex*>(model, index);
+    if (g_lockCells.size() > 20000)
+        g_lockCells.clear(); // items of trees that are long gone
+    const DWORD tick = GetTickCount();
+    ModelIndex at = *index;
+    while (at.row >= 0 && at.column >= 0 && at.model)
+    {
+        const uint32_t state = LockCellState(model, &at);
+        auto it = g_lockCells.find(at.item);
+        if (it == g_lockCells.end() || it->second.state != state || tick - it->second.tick >= 1000)
+        {
+            g_lockCells[at.item] = {state, tick};
+            QAbstractItemModel_dataChanged(model, &at, &at);
+        }
+        ModelIndex parent = {};
+        (*reinterpret_cast<fnModelParent**>(model))[kModelParent](model, &parent, &at);
+        at = parent;
+    }
+    return index;
+}
+
+bool InstallLockColumnRepaintFix()
+{
+    HMODULE qtCore = GetModuleHandleA("QtCore4.dll");
+    if (!qtCore)
+        return false;
+    QAbstractItemModel_dataChanged = reinterpret_cast<fnDataChanged>(
+        GetProcAddress(qtCore, "?dataChanged@QAbstractItemModel@@IAEXABVQModelIndex@@0@Z"));
+    QVariant_toInt = reinterpret_cast<fnVariantToInt>(GetProcAddress(qtCore, "?toInt@QVariant@@QBEHPA_N@Z"));
+    QVariant_dtor = reinterpret_cast<fnVariantDtor>(GetProcAddress(qtCore, "??1QVariant@@QAE@XZ"));
+    // push ebp; mov ebp,esp; sub esp,20h; mov eax,[ebp+8]; mov edx,[eax+4]; push ebx; mov ebx,[QAbstractItemModel::dataChanged]
+    static const unsigned char kPrologue[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x20, 0x8B, 0x45, 0x08,
+                                              0x8B, 0x50, 0x04, 0x53, 0x8B, 0x1D};
+    const unsigned char* fn = reinterpret_cast<const unsigned char*>(ifm_base + kLockCellChanged);
+    if (!QAbstractItemModel_dataChanged || !QVariant_toInt || !QVariant_dtor ||
+        std::memcmp(fn, kPrologue, sizeof(kPrologue)) != 0 ||
+        **reinterpret_cast<void* const* const*>(fn + sizeof(kPrologue)) != reinterpret_cast<void*>(QAbstractItemModel_dataChanged))
+    {
+        LOG("lock column repaint fix: ifm.dll / Qt doesn't match, not installed\n");
+        return false;
+    }
+    g_lockCellHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm_base + kLockCellChanged),
+                                               reinterpret_cast<void*>(&hkLockCellChanged));
+    if (!g_lockCellHook)
+        return false;
+    atexit([] { ForgetIfTargetUnloaded(g_lockCellHook); });
+    LOG("lock column repaint fix installed\n");
+    return true;
+}
+// -----------------------------------------------------------------------------
+
 // dropped viewport updates still go out on their timer after a hook is off, held Element Viewers are let go right away
 void RefreshRepaintFixHooks()
 {
@@ -429,4 +538,7 @@ void RefreshRepaintFixHooks()
     if (!Opt::controlSliderCap && g_sliderChangedHook)
         FlushSliders(); // the ones still waiting get their update now
     Switch(g_sliderChangedHook, Opt::controlSliderCap);
+    if (!Opt::lockColumnRepaintFix)
+        g_lockCells.clear();
+    Switch(g_lockCellHook, Opt::lockColumnRepaintFix);
 }

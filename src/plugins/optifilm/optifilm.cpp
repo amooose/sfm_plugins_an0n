@@ -379,6 +379,7 @@ static void ReadOptions(Config& cfg)
     Opt::pathPulseLimit = cfg.GetBool("pathPulseLimit");
     Opt::pathPulseHz = cfg.GetInt("pathPulseHz", 30);
     Opt::editorRepaintFix = cfg.GetBool("editorRepaintFix");
+    Opt::lockColumnRepaintFix = cfg.GetBool("lockColumnRepaintFix", true);
     Opt::viewportPaintDedupe = cfg.GetBool("viewportPaintDedupe", true);
     Opt::cameraMouseFix = cfg.GetBool("cameraMouseFix", false);
     Opt::aoHalfRes = cfg.GetBool("aoHalfRes", true);
@@ -426,7 +427,7 @@ extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
         {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
         {"cacheDisplayQueries", &Opt::cacheDisplayQueries}, {"skipHiddenPresent", &Opt::skipHiddenPresent},
         {"unfocusedFullSpeed", &Opt::unfocusedFullSpeed}, {"elementViewerCap", &Opt::elementViewerCap},
-        {"controlSliderCap", &Opt::controlSliderCap},
+        {"controlSliderCap", &Opt::controlSliderCap}, {"lockColumnRepaintFix", &Opt::lockColumnRepaintFix},
         {"cameraFovSync", &Opt::cameraFovSync}, {"f6AllToggle", &Opt::f6AllToggle},
         {"asyncImageExport", &Opt::asyncImageExport}, {"fastPngCompression", &Opt::fastPngCompression},
         {"externalPngEncoder", &Opt::externalPngEncoder}, {"warnOverlay", &Opt::warnOverlay},
@@ -643,7 +644,7 @@ static void SetAllOptions(bool on)
                     &Opt::uiPlaybackCap, &Opt::sfmPriority, &Opt::keepWindowDC,
                     &Opt::cacheDisplayQueries, &Opt::skipHiddenPresent, &Opt::unfocusedFullSpeed,
                     &Opt::elementViewerCap, &Opt::controlSliderCap, &Opt::cameraFovSync, &Opt::asyncImageExport,
-                    &Opt::playheadRepaintTrim, &Opt::volumetricCutFix})
+                    &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix})
         *f = on;
     ApplyTimelineBoost();
     ApplyTimerResolution();
@@ -693,6 +694,7 @@ bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceF
     InstallViewportPaintDedupe();
     InstallElementViewerCap();
     InstallControlSliderCap();
+    InstallLockColumnRepaintFix();
     InstallPlayheadRepaintTrim();
     InstallCameraMouseFix();
     InstallAOHalfRes();

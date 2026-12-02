@@ -42,6 +42,9 @@ def _of_main():
          "Every control slider redraws whenever its value changes, with a lot of controls showing that's over a thousand "
          "redraws a second while playing. They now redraw at most this many times a second during playback."),
         ('controlSliderCapHz', 'Slider redraws per second', ''),
+        ('lockColumnRepaintFix', 'Animation set editor lock column repaint fix',
+         "With a rig expanded in the animation set editor, the lock column of every animated control gets redrawn on every frame "
+         "while playing, even though no lock changed. It now only redraws a lock when its state actually changes."),
         ('viewportPaintDedupe', 'Skip duplicate viewport paints (~+5fps)',
          "Drops extra viewport repaints that would only show the same rendered frame again."),
         ('editorRepaintFix', 'Viewport repaint fix',
@@ -105,12 +108,12 @@ def _of_main():
          "Skips the costly timeline number centering (numbers become right-aligned) and stops lower timestrip redraws."),
         ('playheadRepaintTrim', 'Timeline playhead only repaints itself',
          "When the playhead moves, SFM redraws the whole width of the timeline (clips, film strip, motion editor, graph editor curves...) every frame. "
-         "This only redraws the thin strips where the playhead was and where it is now. Same picture, less drawing during playback."),
+         "This only redraws the thin strips where the playhead was and where it is now."),
         ('#', 'Export', ''),
         ('asyncImageExport', 'Faster PNG / JPG export (background encoding)',
-         "SFM compresses every exported PNG / JPG frame on its main thread, at 4K that's ~4s a frame while rendering it takes "
-         "a fraction of that. This hands each frame to background threads (one per CPU core) so SFM moves on to the next "
-         "frame right away. Same files as before. TGA exports aren't affected."),
+         "SFM compresses every exported PNG / JPG frame on its main thread, at 4K it can be over 4s a frame which is a huge time waste."
+         "This hands each frame to background threads (one per CPU core) so SFM moves on to the next "
+         "frame right away. TGA exports aren't affected."),
         ('externalPngEncoder', 'Use the 64-bit PNG encoder (optifilm_resources/optifilm_encoder.exe)',
          "If optifilm_encoder.exe is there, PNG frames are compressed by it instead: a separate 64-bit program using fpng on "
          "every CPU core, so waiting frames don't use SFM's own (32-bit) memory and exports keep up with rendering. "
@@ -388,7 +391,7 @@ def _of_main():
                     w.valueChanged.connect(lambda *a: self.apply(self.values()))
             # Close has to be an accept button, Qt's standard Close is a reject one and would fire revert too
             buttons = QtGui.QDialogButtonBox()
-            buttons.addButton('Close', QtGui.QDialogButtonBox.AcceptRole)
+            buttons.addButton('Done', QtGui.QDialogButtonBox.AcceptRole)
             buttons.addButton(QtGui.QDialogButtonBox.Cancel)
             buttons.accepted.connect(self.accept)
             buttons.rejected.connect(self.revert)

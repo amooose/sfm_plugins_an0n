@@ -11,5 +11,8 @@ bool InstallElementViewerCap();
 // call after InstallElementViewerCap
 bool InstallControlSliderCap();
 
+// animation set editor lock column only repaints a cell when its lock state changed (Opt::lockColumnRepaintFix)
+bool InstallLockColumnRepaintFix();
+
 // hooks / call patch of the ones above only in place while their option is on
 void RefreshRepaintFixHooks();

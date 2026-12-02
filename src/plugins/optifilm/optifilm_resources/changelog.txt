@@ -8,6 +8,7 @@ fontsize=14
 	**Cap UI redraws during playback**: Panels around the viewport redraw less often while playing. The viewport stays at full speed.
 	**Cap Element Viewer redraws during playback**: The Element Viewer no longer redraws every row on every frame.
 	**Cap animation set editor slider redraws during playback**: Control sliders no longer redraw on every value change while playing.
+	**Animation set editor lock column repaint fix**: With a rig expanded, the lock column no longer redraws on every frame while playing.
 	**Skip duplicate viewport paints**: Drops repaints that would show the same frame again.
 	**Viewport repaint fix**: The viewport editor no longer repaints every frame just to refresh the camera button.
 	**Skip presents to the hidden engine window** (experimental): The GPU only handles the frame you actually see.
