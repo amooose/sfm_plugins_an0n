@@ -96,50 +96,71 @@ static SafetyHookInline g_vpUpdateHook, g_vpRepaintRectHook, g_vpRepaintRegionHo
 constexpr DWORD kRendersFlowingMs = 100; // repaint this recent = renders are coming in
 constexpr UINT kFallbackMs = 50;
 
+constexpr int kMaxViewports = 16;
+
 struct ViewportState
 {
+    void* widget = nullptr; // guarded, Qt nulls it if the widget dies (the fallback timer can come after it's gone)
     DWORD lastRepaint = 0;
     bool pending = false; // dropped an update since the last repaint
 };
-static std::map<void*, bool> g_isViewport; // widget -> is a CQViewportArea
-static std::map<void*, ViewportState> g_viewports;
+static ViewportState g_viewports[kMaxViewports];
+static const void* g_viewportMeta = nullptr; // CQViewportArea's meta object, one per class
+static void(__cdecl* g_guardViewport)(void** ptr) = nullptr; // QMetaObject::addGuard
 static UINT_PTR g_fallbackTimer = 0;
 
-static bool IsViewport(void* widget)
+// the widget's slot, nullptr = not a CQViewportArea (or more viewports than slots, those just dont get deduped)
+static ViewportState* Viewport(void* widget)
 {
-    auto it = g_isViewport.find(widget);
-    if (it != g_isViewport.end())
-        return it->second;
+    ViewportState* free = nullptr;
+    for (ViewportState& vp : g_viewports)
+    {
+        if (vp.widget == widget)
+            return &vp;
+        if (!vp.widget && !free)
+            free = &vp;
+    }
     using fnMeta = const void*(__thiscall*)(void*);
     const void* meta = (*reinterpret_cast<fnMeta**>(widget))[0](widget);
-    const char* name = meta ? *reinterpret_cast<const char* const*>(static_cast<const char*>(meta) + 4) : nullptr;
-    const bool is = name && std::strcmp(name, "CQViewportArea") == 0;
-    g_isViewport[widget] = is;
-    return is;
+    if (!meta || (g_viewportMeta && meta != g_viewportMeta))
+        return nullptr;
+    if (!g_viewportMeta)
+    {
+        const char* name = *reinterpret_cast<const char* const*>(static_cast<const char*>(meta) + 4);
+        if (!name || std::strcmp(name, "CQViewportArea") != 0)
+            return nullptr;
+        g_viewportMeta = meta;
+    }
+    if (!free)
+        return nullptr;
+    *free = {};
+    free->widget = widget;
+    g_guardViewport(&free->widget);
+    return free;
 }
 
 static void CALLBACK FallbackTimer(HWND, UINT, UINT_PTR, DWORD)
 {
     KillTimer(nullptr, g_fallbackTimer);
     g_fallbackTimer = 0;
-    for (auto& [widget, vp] : g_viewports)
+    for (ViewportState& vp : g_viewports)
     {
-        if (!vp.pending)
+        if (!vp.widget || !vp.pending)
             continue;
         vp.pending = false;
         vp.lastRepaint = 0; // renders stopped, let it through
-        QWidget_update(widget);
+        QWidget_update(vp.widget);
     }
 }
 
 static void __fastcall hkViewportUpdate(void* widget, void* /*edx*/, const void* rect)
 {
-    if (Opt::viewportPaintDedupe && widget && IsViewport(widget))
+    ViewportState* vp = Opt::viewportPaintDedupe && widget ? Viewport(widget) : nullptr;
+    if (vp)
     {
-        ViewportState& vp = g_viewports[widget];
-        if (GetTickCount() - vp.lastRepaint < kRendersFlowingMs)
+        if (GetTickCount() - vp->lastRepaint < kRendersFlowingMs)
         {
-            vp.pending = true;
+            vp->pending = true;
             if (!g_fallbackTimer)
                 g_fallbackTimer = SetTimer(nullptr, 0, kFallbackMs, &FallbackTimer);
             return;
@@ -150,11 +171,10 @@ static void __fastcall hkViewportUpdate(void* widget, void* /*edx*/, const void*
 
 static void NoteRepaint(void* widget)
 {
-    if (widget && IsViewport(widget))
+    if (ViewportState* vp = widget ? Viewport(widget) : nullptr)
     {
-        ViewportState& vp = g_viewports[widget];
-        vp.lastRepaint = GetTickCount();
-        vp.pending = false;
+        vp->lastRepaint = GetTickCount();
+        vp->pending = false;
     }
 }
 
@@ -180,7 +200,11 @@ bool InstallViewportPaintDedupe()
     void* updateRect = GetProcAddress(qtGui, "?update@QWidget@@QAEXABVQRect@@@Z");
     void* repaintRect = GetProcAddress(qtGui, "?repaint@QWidget@@QAEXABVQRect@@@Z");
     void* repaintRegion = GetProcAddress(qtGui, "?repaint@QWidget@@QAEXABVQRegion@@@Z");
-    if (!QWidget_update || !updateRect || !repaintRect || !repaintRegion)
+    HMODULE qtCoreDll = GetModuleHandleA("QtCore4.dll");
+    g_guardViewport = qtCoreDll ? reinterpret_cast<void(__cdecl*)(void**)>(
+                                      GetProcAddress(qtCoreDll, "?addGuard@QMetaObject@@SAXPAPAVQObject@@@Z"))
+                                : nullptr;
+    if (!QWidget_update || !updateRect || !repaintRect || !repaintRegion || !g_guardViewport)
     {
         LOG("viewport paint dedupe: Qt exports not found, not installed\n");
         return false;
@@ -527,8 +551,6 @@ bool InstallLockColumnRepaintFix()
 void RefreshRepaintFixHooks()
 {
     g_editorPatch.Set(Opt::editorRepaintFix);
-    if (Opt::viewportPaintDedupe && !g_vpUpdateHook.enabled())
-        g_isViewport.clear(); // widgets died while it was off, their addresses get reused
     Switch(g_vpRepaintRectHook, Opt::viewportPaintDedupe);
     Switch(g_vpRepaintRegionHook, Opt::viewportPaintDedupe);
     Switch(g_vpUpdateHook, Opt::viewportPaintDedupe);

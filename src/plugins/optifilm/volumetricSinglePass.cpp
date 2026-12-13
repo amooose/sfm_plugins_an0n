@@ -277,7 +277,9 @@ struct Swap
 };
 static std::vector<Swap> g_swaps;
 
-static SafetyHookInline g_drawHook, g_setDSHook, g_resetHook;
+static SafetyHookInline g_setDSHook;
+static int g_deviceUser = -1; // our place in sfmDevice's shared draw + reset hooks
+static bool g_userOn = false;
 static bool g_intzOk = false, g_intzChecked = false;
 
 static bool IsTextureSurface(IDirect3DSurface9* s)
@@ -606,8 +608,9 @@ static bool SinglePass(IDirect3DDevice9* dev, int kind, INT base, UINT minIndex,
     return ok;
 }
 
-static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts,
-                                       UINT startIndex, UINT primCount)
+// true = we drew it, false = SFM's own draw runs
+static bool OnDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
+                          UINT primCount)
 {
     // shader objects as soon as the compile is through, so the driver has them early too
     if (g_shaders.device != dev && g_compiled && Opt::volumetricSinglePass)
@@ -622,40 +625,31 @@ static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t
             const int kind = Kind(ps);
             ps->Release();
             if (kind >= 0 && SinglePass(dev, kind, base, minIndex, numVerts))
-                return D3D_OK;
+                return true;
         }
     }
-    return g_drawHook.stdcall<HRESULT>(dev, type, base, minIndex, numVerts, startIndex, primCount);
+    return false;
 }
 
-static HRESULT __stdcall hkReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
+static void OnReset(IDirect3DDevice9* dev)
 {
     ReleaseSwaps(dev);
-    return g_resetHook.stdcall<HRESULT>(dev, pp);
 }
 
 bool InstallVolumetricSinglePass()
 {
-    atexit([] {
-        ForgetIfTargetUnloaded(g_drawHook);
-        ForgetIfTargetUnloaded(g_setDSHook);
-        ForgetIfTargetUnloaded(g_resetHook);
-    });
+    // Reset + DrawIndexedPrimitive are shared with fast preview AO (sfmDevice), SetDepthStencilSurface is only ours
+    g_deviceUser = AddDeviceUser(&OnDrawIndexed, &OnReset);
+    atexit([] { ForgetIfTargetUnloaded(g_setDSHook); });
     WhenSfmDeviceReady([](IDirect3DDevice9* dev) {
         void** vt = *reinterpret_cast<void***>(dev);
-        g_resetHook = safetyhook::create_inline(vt[16], reinterpret_cast<void*>(&hkReset));
-        g_setDSHook = safetyhook::create_inline(vt[39], reinterpret_cast<void*>(&hkSetDepthStencil));
-        g_drawHook = safetyhook::create_inline(vt[82], reinterpret_cast<void*>(&hkDrawIndexed));
+        // made switched off, SFM only runs into it once the hook object is in place
+        g_setDSHook = safetyhook::create_inline(vt[39], reinterpret_cast<void*>(&hkSetDepthStencil), safetyhook::InlineHook::StartDisabled);
         // the device usually shows up after boot's refresh, so match the option here
-        if (!Opt::volumetricSinglePass)
-        {
-            Switch(g_drawHook, false);
-            Switch(g_setDSHook, false);
-            Switch(g_resetHook, false);
-        }
-        LOG("volumetrics in one pass %s\n", g_drawHook && g_setDSHook ? "installed" : "failed");
+        Switch(g_setDSHook, Opt::volumetricSinglePass);
+        LOG("volumetrics in one pass %s\n", g_setDSHook && g_deviceUser >= 0 ? "installed" : "failed");
     });
-    return true;
+    return g_deviceUser >= 0;
 }
 
 // off = SFM's own depth buffers go back in and the device hooks come out (main thread, same as the draws)
@@ -665,10 +659,10 @@ void RefreshVolumetricSinglePassHooks()
         StartCompile();
     if (!Opt::volumetricSinglePass)
         ReleaseSwaps(GetSfmDevice());
-    else if (g_drawHook && !g_drawHook.enabled())
+    else if (!g_userOn)
         g_kind.clear(); // shaders freed while it was off, their addresses get reused
-    Switch(g_drawHook, Opt::volumetricSinglePass);
+    g_userOn = Opt::volumetricSinglePass;
     Switch(g_setDSHook, Opt::volumetricSinglePass);
-    Switch(g_resetHook, Opt::volumetricSinglePass);
+    SetDeviceUser(g_deviceUser, Opt::volumetricSinglePass);
 }
 // -----------------------------------------------------------------------------

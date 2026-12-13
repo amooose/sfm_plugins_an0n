@@ -31,7 +31,7 @@ def _of_main():
          "Holds Qt's screen copies until the GPU has caught up, so CPU and GPU work in parallel and a busy GPU can't stall the UI. "
          "Can possibly cause the viewport to feel smoother."),
         ('uiPlaybackCap', 'Cap UI redraws during playback',
-         "While playing back, the panels around the viewport (timeline, graph editor...) are re-drawn way more than necessary. "
+         "While playing back, the panels around the viewport (timeline, graph editor) are re-drawn way more than necessary. "
          "Limit the refreshes per second of these. (The viewport itself still runs at full speed. Needs Smoother frames on.)"),
         ('uiPlaybackCapHz', 'UI redraws per second', ''),
         ('elementViewerCap', 'Cap Element Viewer redraws during playback',
@@ -72,19 +72,19 @@ def _of_main():
          "Moving a control rebuilds its whole motion path on every mouse move, that is what makes FK posing on IK rigs lag. "
          "This makes each rebuild a lot faster, the path looks and updates the same as before."),
         ('attrNameCache', 'Faster attribute lookups (~+5fps)',
-         "Remembers the internal id for attribute names SFM looks up every frame (position, transform...) instead of re-hashing the name each time."),
+         "Remembers the internal id for attribute names SFM looks up every frame (position, transform) instead of re-hashing the name each time."),
         ('fastExprParse', 'Faster rig expressions (~+15fps)',
          "Speeds up the keyword checks SFM does while re-reading rig expression and flex rule formulas every frame."),
         ('batchMotionPath', 'Fast motion path drawing',
          "Draws the viewport motion path (the green dots) in a few batched draw calls instead of thousands."),
-        ('pathPulseLimit', 'Motion path pulse repaint cap',
+        ('pathPulseLimit', 'Motion path pulse cap',
          "Limits the motion path highlight animation to the rate below instead of repainting the viewport nonstop."),
         ('pathPulseHz', 'Pulse repaints per second', ''),
         ('#', 'Ambient occlusion', ''),
         ('aoHalfRes', 'Fast preview AO (temporal) (~+5-10fps)',
          "Computes ambient occlusion at a lower resolution (see AO resolution below) and scales it up before SFM blurs it. The AO noise is averaged over "
          "the last few frames (following the camera), so it's smooth without a static grain or shimmer. "
-         "Much faster than SFM's AO, meant for previewing, exports always use SFM's own AO. Ctrl+Alt+Shift cycles off / temporal / raw in the viewport."),
+         "Much faster than SFM's AO, meant for previewing, exports always use SFM's own AO."),
         ('aoTemporalPercent', 'Temporal blend % (higher = less trailing on moving characters, more grain)',
          'Decimals allowed, 0.5 to 100.'),
         ('aoHalfResRaw', 'Fast preview AO (raw)',
@@ -107,11 +107,11 @@ def _of_main():
         ('timelineFPSBoost', 'Faster timeline drawing (~+10fps or more)',
          "Skips the costly timeline number centering (numbers become right-aligned) and stops lower timestrip redraws."),
         ('playheadRepaintTrim', 'Timeline playhead only repaints itself',
-         "When the playhead moves, SFM redraws the whole width of the timeline (clips, film strip, motion editor, graph editor curves...) every frame. "
+         "When the playhead moves, SFM redraws the whole width of the timeline (clips, film strip, motion editor, graph editor curves) every frame. "
          "This only redraws the thin strips where the playhead was and where it is now."),
         ('#', 'Export', ''),
         ('asyncImageExport', 'Faster PNG / JPG export (background encoding)',
-         "SFM compresses every exported PNG / JPG frame on its main thread, at 4K it can be over 4s a frame which is a huge time waste."
+         "SFM compresses every exported PNG / JPG frame on its main thread, at 4K it can be over 4s a frame which is a huge time waste. "
          "This hands each frame to background threads (one per CPU core) so SFM moves on to the next "
          "frame right away. TGA exports aren't affected."),
         ('externalPngEncoder', 'Use the 64-bit PNG encoder (optifilm_resources/optifilm_encoder.exe)',
@@ -119,7 +119,7 @@ def _of_main():
          "every CPU core, so waiting frames don't use SFM's own (32-bit) memory and exports keep up with rendering. "
          "Without it, frames are compressed inside SFM with up to ~160MB of frames waiting."),
         ('fastPngCompression', 'Fast PNG compression (bigger files)',
-         "Uses the fastest PNG compression: faster to write, files are bigger. Image quality is "
+         "Uses the fastest PNG compression: faster to write, files are bigger (not by much tbh). Image quality is "
          "the same, PNG is lossless either way."),
         ('#', 'Camera', ''),
         ('cameraMouseFix', 'Camera uses mouse raw input',
@@ -136,17 +136,17 @@ def _of_main():
         ('f6AllToggle', 'F6 turns all options off / on',
          "Press F6 in SFM to turn every Optifilm option off, press again to turn them all on. Handy for comparing fps. "
          "Doesn't change your saved settings, changing any setting or restarting puts them back."),
+        ('avgFpsCounter', 'Avg FPS counter',
+         "The Avg FPS label in the status bar."),
         ('#', 'Debug', ''),
         ('warnOverlay', 'Crash warning on the model picker',
          "Shows a red \"This MDL will crash SFM if loaded!\" note next to Open on the model picker "
          "(with Prevent model loader menu crashes on)."),
-        ('avgFpsCounter', 'Avg FPS counter',
-         "The Avg FPS label in the status bar. Off = it's hidden and stops updating."),
     ]
     # number settings, always a number box (a value of 0/1 would otherwise look like a checkbox)
     NUMBERS = {'smartKeyDrag_minMs', 'pathPulseHz', 'uiPlaybackCapHz', 'aoTemporalPercent', 'elementViewerCapHz', 'controlSliderCapHz'}
     # number settings that take decimals: (min, max, step)
-    DECIMALS = {'aoTemporalPercent': (1.0, 100.0, 1.0)}
+    DECIMALS = {'aoTemporalPercent': (0.5, 100.0, 0.5)}
     # options shown as a dropdown, the value saved is the index
     CHOICES = {'aoResolution': ['Auto', 'Half', 'Full']}
     # only one of each pair can be on, checking one unchecks the other
@@ -284,19 +284,28 @@ def _of_main():
             inner = QtGui.QWidget()
             col = QtGui.QVBoxLayout(inner)
             vals = read_cfg()
-            # show whats actually running (F6 / Ctrl+Alt+Shift flip things without touching the cfg)
+            # the boxes show the saved settings. F6 flips things without touching the cfg,
+            # showing those here would get them saved with the next change, so they only get a note
+            flipped = False
             try:
                 import ctypes
                 live = ctypes.CDLL(DLL).Optifilm_GetOption
                 live.restype = ctypes.c_int
                 for k in vals:
-                    v = live(k)
-                    if v >= 0:
-                        vals[k] = str(v)
+                    if vals[k] in ('0', '1') and live(k) in (0, 1) and live(k) != int(vals[k]):
+                        flipped = True
             except Exception:
                 pass
+            if flipped:
+                note = QtGui.QLabel('Some options are flipped right now (F6). '
+                                    'This shows your saved settings, changing one puts them all back.')
+                note.setWordWrap(True)
+                note.setStyleSheet('color: #e6c06a;')
+                lay.addWidget(note)
             known = [o[0] for o in OPTIONS]
-            unknown = [(k, k, '') for k in sorted(vals) if k not in known and not k.endswith('_deprecated')]
+            # cfg only keys, never shown
+            hidden = ('flushAfterGpuSync',)
+            unknown = [(k, k, '') for k in sorted(vals) if k not in known and k not in hidden and not k.endswith('_deprecated')]
             rows = list(OPTIONS) + ([('#', 'Other', '')] + unknown if unknown else [])
             self.edits = {}
             first_header = True
@@ -426,13 +435,15 @@ def _of_main():
                     QtGui.QMessageBox.information(self, 'Optifilm', 'Saved. Restart SFM to apply the changes.')
 
         def revert(self):
-            self.apply(self.original)
+            # nothing changed = nothing to put back (and F6's state stays how it is)
+            if self.values() != self.original:
+                self.apply(self.original)
             self.close()
 
     class ChangeLog(QtGui.QDialog):
         def __init__(self, parent):
             QtGui.QDialog.__init__(self, parent)
-            self.setWindowTitle('Optifilm Change Log' + (' (%s)' % VERSION if VERSION else ''))
+            self.setWindowTitle('Optifilm by an0nymooose - Change Log' + (' (%s)' % VERSION if VERSION else ''))
             self.resize(600, 520)
             lay = QtGui.QVBoxLayout(self)
             text = QtGui.QTextBrowser()  # one scrollable box; the file is read each time it opens
@@ -567,7 +578,99 @@ def _of_main():
     menu.aboutToShow.connect(open_menu)
     bar.addMenu(menu)  # after Help, the last menu
 
+)PY" R"PY(
+    # Export Movie window: a note under Duration saying the encoder is used, missing or out of date (PNG image
+    # sequences only, that's all the encoder does, and only with it switched on in Settings). click = what it means. looked at twice a second, the timer does
+    # nothing unless that window is the active one. any error = the note is skipped, the export window is never broken
+    def add_encoder_note():
+        import ctypes
+        from PySide import QtCore
+        state_fn = ctypes.CDLL(DLL).Optifilm_EncoderState
+        state_fn.restype = ctypes.c_int
+        where = os.path.join(os.path.dirname(DLL), 'optifilm_resources', 'optifilm_encoder.exe')
+        slower = ("PNG image sequences still export, but the frames are compressed inside SFM instead: "
+                  "slower, and the frames waiting to be written use SFM's own (32-bit) memory.")
+        # state -> (text, what the click says, icon, text color)
+        TEXT = {
+            3: ('Optifilm Encoder enabled',
+                'PNG frames get compressed by optifilm_encoder.exe instead of SFM. It\'s a separate 64-bit program '
+                'that uses all your CPU cores, so exports are faster and waiting frames don\'t eat SFM\'s memory.\n\n'
+                'It runs in the background (hidden) when the export starts, and closes when it\'s done or cancelled.',
+                QtGui.QStyle.SP_DialogYesButton, '#8fce8f'),
+            1: ('optifilm_encoder.exe missing!',
+                'Optifilm\'s 64-bit PNG encoder was not found. Install here:\n\n%s\n\n%s\n\n'
+                'Put optifilm_encoder.exe in that folder, the next export uses it '
+                '(no restart needed).' % (where, slower),
+                QtGui.QStyle.SP_MessageBoxInformation, '#e6c06a'),
+            2: ('optifilm_encoder.exe out of date!',
+                'The optifilm_encoder.exe in this folder is from an older Optifilm version and is not used:\n\n%s\n\n%s\n\n'
+                'Check the Optifilm guide for the link to the latest version and replace the file, the next export '
+                'uses it (no restart needed).' % (where, slower),
+                QtGui.QStyle.SP_MessageBoxInformation, '#e6c06a'),
+        }
+
+        # sits in the empty strip under the Duration row, placed by hand: the window's layout is left alone
+        # (and never walked, QLayoutItem objects from PySide take SFM down)
+        def place(dlg, note):
+            for lab in dlg.findChildren(QtGui.QLabel):
+                if lab.isVisible() and lab.text().replace('&', '').strip() == 'Duration':
+                    note.adjustSize()
+                    note.move(lab.x(), lab.y() + lab.height() + 3)
+                    note.raise_()
+                    return True
+            return False
+
+        def clicked():
+            dlg = QtGui.QApplication.activeModalWidget() or QtGui.QApplication.activeWindow()
+            note = dlg.findChild(QtGui.QToolButton, 'optifilmEncoderNote') if isinstance(dlg, QtGui.QWidget) else None
+            state = int(note.property('encoderState') or 0) if note is not None else 0
+            if state in TEXT:
+                QtGui.QMessageBox.information(dlg, 'Optifilm', TEXT[state][1])
+
+        def tick():
+            try:
+                # some of SFM's windows come back as a bare QObject, those have no title to ask for
+                dlg = QtGui.QApplication.activeModalWidget() or QtGui.QApplication.activeWindow()
+                if not isinstance(dlg, QtGui.QWidget) or not dlg.windowTitle().startswith('Export Movie'):
+                    return
+                note = dlg.findChild(QtGui.QToolButton, 'optifilmEncoderNote')
+                state = state_fn()
+                if note is None:
+                    if not state:
+                        return
+                    note = QtGui.QToolButton(dlg)
+                    note.setObjectName('optifilmEncoderNote')
+                    note.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+                    note.setAutoRaise(True)
+                    note.setCursor(QtCore.Qt.PointingHandCursor)
+                    note.setIconSize(QtCore.QSize(14, 14))
+                    note.setFixedHeight(20)
+                    note.setToolTip('Click for details')
+                    note.clicked.connect(clicked)
+                    note.hide()
+                texts = [c.currentText() for c in dlg.findChildren(QtGui.QComboBox) if c.isVisible()]
+                show = state in TEXT and 'PNG' in texts and 'Image Sequence' in texts
+                if show and (note.property('encoderState') != state or note.text() != TEXT[state][0]):
+                    note.setProperty('encoderState', state)
+                    note.setText(TEXT[state][0])
+                    note.setIcon(note.style().standardIcon(TEXT[state][2]))
+                    note.setStyleSheet('QToolButton { color: %s; border: none; padding: 0; }' % TEXT[state][3])
+                show = show and place(dlg, note)  # no Duration row = not the window we know, stays hidden
+                if note.isVisible() != show:
+                    note.setVisible(show)
+            except Exception as e:
+                timer.stop()
+                print('Optifilm: encoder note skipped (%s)' % e)
+        timer = QtCore.QTimer(menu)
+        timer.timeout.connect(tick)
+        timer.start(500)
+        return (timer, tick, clicked)
+
     import __main__
+    try:
+        __main__._optifilm_encoder_note = add_encoder_note()
+    except Exception as e:
+        print('Optifilm: encoder note not added (%s)' % e)
     __main__._optifilm_menu = menu  # keep the Python objects alive
     os.environ['OPTIFILM_MENU'] = '1'
 

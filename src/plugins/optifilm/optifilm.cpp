@@ -644,8 +644,10 @@ static void SetAllOptions(bool on)
                     &Opt::uiPlaybackCap, &Opt::sfmPriority, &Opt::keepWindowDC,
                     &Opt::cacheDisplayQueries, &Opt::skipHiddenPresent, &Opt::unfocusedFullSpeed,
                     &Opt::elementViewerCap, &Opt::controlSliderCap, &Opt::cameraFovSync, &Opt::asyncImageExport,
-                    &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix})
+                    &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix,
+                    &Opt::volumetricSinglePass})
         *f = on;
+    Opt::aoHalfResRaw = false; // only one AO mode at a time, all on = the temporal one
     ApplyTimelineBoost();
     ApplyTimerResolution();
     ApplyPriority();

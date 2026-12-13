@@ -25,9 +25,10 @@
 // blur + composite run like normal, anything unexpected falls back to SFM's own full res draw
 // aoResolution: 0 auto (half from 2400px wide up, too coarse below that), 1 half, 2 full (temporal only, for quality)
 
-static SafetyHookInline g_drawHook, g_resetHook;
+static int g_deviceUser = -1; // our place in sfmDevice's shared draw + reset hooks
+static bool g_userOn = false;
 
-static bool g_toggleWasDown = false, g_failLogged = false;
+static bool g_failLogged = false;
 
 // SFM's AO pixel shader defines c27 = (0.5, -0.5, 1e7, 0.618)
 static bool IsAOShader(const std::vector<DWORD>& code)
@@ -457,7 +458,7 @@ static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UI
     dev->SetPixelShaderConstantF(2, halfC2, 1);
     if (temporal)
         dev->SetPixelShaderConstantF(1, movedC1, 1);
-    const HRESULT hr = g_drawHook.stdcall<HRESULT>(dev, type, base, minIndex, numVerts, startIndex, primCount);
+    const HRESULT hr = SfmDrawIndexed(dev, type, base, minIndex, numVerts, startIndex, primCount);
     dev->SetPixelShaderConstantF(2, c2, 1);
     if (temporal)
         dev->SetPixelShaderConstantF(1, c1, 1);
@@ -478,15 +479,16 @@ static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UI
     {
         g_stretchFailed = true; // dont keep trying every frame
         LOG("fast preview AO: upscale failed, using SFM's full res AO\n");
-        g_drawHook.stdcall<HRESULT>(dev, type, base, minIndex, numVerts, startIndex, primCount);
+        SfmDrawIndexed(dev, type, base, minIndex, numVerts, startIndex, primCount);
     }
     half->Release();
     rt->Release();
     return true;
 }
 
-static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts,
-                                       UINT startIndex, UINT primCount)
+// true = we drew it, false = SFM's own draw runs
+static bool OnDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
+                          UINT primCount)
 {
     // only full screen quad draws, everything else goes straight through
     if (primCount == 2 && numVerts == 4)
@@ -498,23 +500,10 @@ static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t
             ps->Release();
             if (ao)
             {
-                // Ctrl+Alt+Shift cycles off -> temporal -> raw for a quick look/speed compare, only while SFM is focused
-                DWORD pid = 0;
-                const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-                                  (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
-                                  GetWindowThreadProcessId(GetForegroundWindow(), &pid) && pid == GetCurrentProcessId();
-                if (down && !g_toggleWasDown)
-                {
-                    const bool smoothed = !Opt::aoHalfRes && !Opt::aoHalfResRaw;
-                    Opt::aoHalfResRaw = Opt::aoHalfRes;
-                    Opt::aoHalfRes = smoothed;
-                    LOG("fast preview AO %s\n", Opt::aoHalfRes ? "ON (temporal)" : Opt::aoHalfResRaw ? "ON (raw)" : "OFF");
-                }
-                g_toggleWasDown = down;
                 // exports always get SFM's own AO
                 const bool on = (Opt::aoHalfRes || Opt::aoHalfResRaw) && !SfmExporting();
                 if (on && HalfResAO(dev, type, base, minIndex, numVerts, startIndex, primCount))
-                    return D3D_OK;
+                    return true;
                 if (on && !g_failLogged)
                 {
                     g_failLogged = true;
@@ -523,47 +512,31 @@ static HRESULT __stdcall hkDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE t
             }
         }
     }
-    return g_drawHook.stdcall<HRESULT>(dev, type, base, minIndex, numVerts, startIndex, primCount);
+    return false;
 }
 
-static HRESULT __stdcall hkReset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
+static void OnReset(IDirect3DDevice9*)
 {
     ReleaseHalf(); // D3DPOOL_DEFAULT, has to be gone before a reset
-    return g_resetHook.stdcall<HRESULT>(dev, pp);
 }
 
 bool InstallAOHalfRes()
 {
-    // hook Reset + DrawIndexedPrimitive on SFM's own device
-    atexit([] {
-        ForgetIfTargetUnloaded(g_drawHook);
-        ForgetIfTargetUnloaded(g_resetHook);
-    });
-    WhenSfmDeviceReady([](IDirect3DDevice9* dev) {
-        void** vt = *reinterpret_cast<void***>(dev);
-        g_resetHook = safetyhook::create_inline(vt[16], reinterpret_cast<void*>(&hkReset));
-        g_drawHook = safetyhook::create_inline(vt[82], reinterpret_cast<void*>(&hkDrawIndexed));
-        // the device usually shows up after boot's refresh, so match the options here (nothing's been made yet)
-        if (!Opt::aoHalfRes && !Opt::aoHalfResRaw)
-        {
-            Switch(g_drawHook, false);
-            Switch(g_resetHook, false);
-        }
-        LOG("fast preview AO %s (Ctrl+Alt+Shift cycles off / temporal / raw while it's on)\n", g_drawHook ? "installed" : "failed");
-    });
-    return true;
+    // Reset + DrawIndexedPrimitive on SFM's own device, shared with the one pass volumetrics (sfmDevice)
+    g_deviceUser = AddDeviceUser(&OnDrawIndexed, &OnReset);
+    LOG("fast preview AO %s\n", g_deviceUser >= 0 ? "installed" : "failed");
+    return g_deviceUser >= 0;
 }
 
-// off = our textures go (main thread, same as the draws) and both device hooks come out
-// Ctrl+Alt+Shift lives in the draw hook, so it only works while one of the two is on in Settings
+// off = our textures go (main thread, same as the draws) and we're out of the device hooks
 void RefreshAOHalfResHooks()
 {
     const bool on = Opt::aoHalfRes || Opt::aoHalfResRaw;
     if (!on)
         ReleaseHalf();
-    else if (g_drawHook && !g_drawHook.enabled())
+    else if (!g_userOn)
         g_isAO.clear(); // shaders freed while it was off, their addresses get reused
-    Switch(g_drawHook, on);
-    Switch(g_resetHook, on);
+    g_userOn = on;
+    SetDeviceUser(g_deviceUser, on);
 }
 // -----------------------------------------------------------------------------

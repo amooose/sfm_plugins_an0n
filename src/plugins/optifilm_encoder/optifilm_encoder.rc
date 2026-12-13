@@ -1,9 +1,14 @@
 // version info, so the exe isn't an anonymous blob to antivirus heuristics
 #include <winres.h>
+#include "../optifilm/encoderVersion.h"
+
+#define VER_STR2(x) #x
+#define VER_STR(x) VER_STR2(x)
+#define VER_TEXT VER_STR(OPTIFILM_ENCODER_VERSION) ".0.0.0"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION OPTIFILM_ENCODER_VERSION,0,0,0
+ PRODUCTVERSION OPTIFILM_ENCODER_VERSION,0,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -14,14 +19,14 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName", "Optifilm"
+            VALUE "CompanyName", "Optifilm by an0nymooose"
             VALUE "FileDescription", "Optifilm PNG encoder for Source Filmmaker image sequence export"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", VER_TEXT
             VALUE "InternalName", "optifilm_encoder"
             VALUE "LegalCopyright", "Optifilm"
             VALUE "OriginalFilename", "optifilm_encoder.exe"
             VALUE "ProductName", "Optifilm"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", VER_TEXT
         END
     END
     BLOCK "VarFileInfo"
