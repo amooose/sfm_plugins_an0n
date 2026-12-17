@@ -99,6 +99,10 @@ def _of_main():
         ('volumetricSinglePass', 'Volumetric lights in one pass',
          "SFM draws every volumetric light as 64 slices blended into the image one by one, the main cost of exports with volumetrics. "
          "This draws each light in one pass with the same planes, textures and math. Viewport and exports."),
+        ('volumetricFast', 'Faster volumetric lights (experimental)',
+         "Viewport only. Renders the light at half resolution with fewer slices per motion blur sample."
+         "This does make the final export not exactly the same as SFM's (its very close though at high motion samples). Needs the option above. "
+         "This does NOT change your final render export. Exports have their own checkbox for this in the export movie window."),
         ('#', 'Graph editor and timeline', ''),
         ('smartKeyDrag', 'Faster graph editor key drag',
          "While you drag keys, only the newest mouse position is applied.\n"
@@ -109,6 +113,17 @@ def _of_main():
         ('playheadRepaintTrim', 'Timeline playhead only repaints itself',
          "When the playhead moves, SFM redraws the whole width of the timeline (clips, film strip, motion editor, graph editor curves) every frame. "
          "This only redraws the thin strips where the playhead was and where it is now."),
+        ('fastMotionCurves', 'Faster motion editor curves',
+         "Moving a control redraws curves in the motion editor, many selections with many curves can drop SFM to ~20fps. "
+         "This draws the same lines a lot faster."),
+)PY"
+    R"PY(        ('#', 'Multicore rendering (experimental)', ''),
+        ('multicoreViewport', 'Multicore viewport',
+         "Enables multicore rendering which source engine already supports. Only catch is it breaks a lot of stuff in SFM, BUT.."
+         "I've added fixes for a lot of them, just be warned stability MAY be affected. I will improve this over time."),
+        ('multicoreExport', 'Multicore export',
+         "The same multicore rendering but for movie and image sequence exports. Posters aren't affected."
+         "Motion blur / depth of field grain can SLIGHTLY come out different each time, but it is very minimal."),
         ('#', 'Export', ''),
         ('asyncImageExport', 'Faster PNG / JPG export (background encoding)',
          "SFM compresses every exported PNG / JPG frame on its main thread, at 4K it can be over 4s a frame which is a huge time waste. "
@@ -118,6 +133,11 @@ def _of_main():
          "If optifilm_encoder.exe is there, PNG frames are compressed by it instead: a separate 64-bit program using fpng on "
          "every CPU core, so waiting frames don't use SFM's own (32-bit) memory and exports keep up with rendering. "
          "Without it, frames are compressed inside SFM with up to ~160MB of frames waiting."),
+           ('fastExport', 'Faster movie export (PNG and MP4)',
+     "SFM normally waits on your GPU after every single frame, and redraws its whole UI each time too. "
+     "This lets it start the next frame right away and stops the UI redraws while exporting, so it's a lot faster (up to ~5x in light scenes). "
+     "The preview is hidden by default, you can toggle Show preview in the progress window. "
+     "Doesn't affect the look of the final output. (Needs the 64-bit PNG encoder on)"),
         ('fastPngCompression', 'Fast PNG compression (bigger files)',
          "Uses the fastest PNG compression: faster to write, files are bigger (not by much tbh). Image quality is "
          "the same, PNG is lossless either way."),
@@ -137,7 +157,7 @@ def _of_main():
          "Press F6 in SFM to turn every Optifilm option off, press again to turn them all on. Handy for comparing fps. "
          "Doesn't change your saved settings, changing any setting or restarting puts them back."),
         ('avgFpsCounter', 'Avg FPS counter',
-         "The Avg FPS label in the status bar."),
+         "The Avg FPS (for playback only) label in the status bar."),
         ('#', 'Debug', ''),
         ('warnOverlay', 'Crash warning on the model picker',
          "Shows a red \"This MDL will crash SFM if loaded!\" note next to Open on the model picker "
@@ -154,6 +174,7 @@ def _of_main():
     # Settings window text size in px (SFM's default is 11)
     SETTINGS_FONT_PX = 14.5
     SUBS = {
+        'volumetricFast': 'volumetricSinglePass',
         'uiPlaybackCapHz': 'uiPlaybackCap',
         'aoTemporalPercent': 'aoHalfRes',
         'smartKeyDrag_minMs': 'smartKeyDrag',
@@ -303,8 +324,8 @@ def _of_main():
                 note.setStyleSheet('color: #e6c06a;')
                 lay.addWidget(note)
             known = [o[0] for o in OPTIONS]
-            # cfg only keys, never shown
-            hidden = ('flushAfterGpuSync',)
+            # never shown: cfg only keys, and the ones the Export Movie window has checkboxes for
+            hidden = ('flushAfterGpuSync', 'volumetricFastExport', 'videoExport', 'exportPreview')
             unknown = [(k, k, '') for k in sorted(vals) if k not in known and k not in hidden and not k.endswith('_deprecated')]
             rows = list(OPTIONS) + ([('#', 'Other', '')] + unknown if unknown else [])
             self.edits = {}
@@ -495,8 +516,26 @@ def _of_main():
             avg = QtGui.QLabel('Avg FPS: --')
             avg.setFixedWidth(avg.fontMetrics().width('Avg FPS: 0000.0') + 8)
             sbs[0].insertPermanentWidget(0, avg)
+            # multicore next to the fps, there while it's on
+            mc = QtGui.QLabel('Multicore: ON')
+            mc.setFixedWidth(mc.fontMetrics().width('Multicore: starting') + 12)
+            mc.hide()
+            sbs[0].insertPermanentWidget(0, mc)
+            mc_shown = [None]
+            def mc_tick():
+                on = opt('multicoreViewport') == 1
+                want = None
+                if on:
+                    want = 'ON' if dll.Optifilm_MulticoreState() == 2 else 'starting'
+                if want == mc_shown[0]:
+                    return
+                mc_shown[0] = want
+                mc.setVisible(want is not None)
+                mc.setText('Multicore: %s' % want)
+                mc.setStyleSheet('color: %s; font-weight: bold' % ('#5fd35f' if want == 'ON' else '#e0a030'))
             # avgFpsCounter off (debug setting) = label hidden, nothing repaints
             def tick():
+                mc_tick()
                 if opt('avgFpsCounter') == 0:
                     if avg.isVisible():
                         avg.hide()
@@ -508,7 +547,7 @@ def _of_main():
             timer = QtCore.QTimer(avg)
             timer.timeout.connect(tick)
             timer.start(250)
-            __main__._optifilm_avgfps = (avg, timer, tick)  # keep the Python objects alive
+            __main__._optifilm_avgfps = (avg, timer, tick, mc, mc_tick)  # keep the Python objects alive
         except Exception as e:
             __main__._optifilm_avgfps = False
             print('Optifilm: Avg FPS counter not added (%s)' % e)
@@ -649,7 +688,7 @@ def _of_main():
                     note.clicked.connect(clicked)
                     note.hide()
                 texts = [c.currentText() for c in dlg.findChildren(QtGui.QComboBox) if c.isVisible()]
-                show = state in TEXT and 'PNG' in texts and 'Image Sequence' in texts
+                show = state in TEXT and ('PNG' in texts and 'Image Sequence' in texts or 'MP4 (H.265)' in texts)
                 if show and (note.property('encoderState') != state or note.text() != TEXT[state][0]):
                     note.setProperty('encoderState', state)
                     note.setText(TEXT[state][0])
@@ -666,11 +705,211 @@ def _of_main():
         timer.start(500)
         return (timer, tick, clicked)
 
+)PY" R"PY(
+    # Export Movie window: faster volumetric lights on / off for exports, in More Options > Render Settings under
+    # Ambient Occlusion, (i) = why it's a choice. saved in the cfg, off until someone turns it on
+    def add_volumetric_box():
+        import ctypes
+        from PySide import QtCore
+        optifilm = ctypes.CDLL(DLL)
+        optifilm.Optifilm_GetOption.restype = ctypes.c_int
+        KEY = 'volumetricFastExport'
+        WHY = ("Renders volumetric lights a lot faster, but the exported frame isn't exactly the same as native SFM pixel for pixel, but honestly it is very hard to notice.\n\n"
+               "The light beams are worked out at half resolution, with fewer slices per motion blur sample. "
+               "Higher samples = hard to notice, Fewer = grainy-ish (or progressive refinement off) .\n\n"
+               "Time savings scale with the amount of volumetric lights you have. 1 vol light cut by 5-13% of time. 5 lights render time was cut by 50%.\n"
+               "Off: default SFM volumetric lighting.\n\n")
+        NEEDS = "\n\nGreyed out because 'Volumetric lights in one pass' is off in Optifilm > Settings, this needs it."
+
+        def one_pass():
+            return optifilm.Optifilm_GetOption('volumetricSinglePass') == 1
+
+        def export_window():
+            dlg = QtGui.QApplication.activeModalWidget() or QtGui.QApplication.activeWindow()
+            # some of SFM's windows come back as a bare QObject, those have no title to ask for
+            return dlg if isinstance(dlg, QtGui.QWidget) and dlg.windowTitle().startswith('Export Movie') else None
+
+        def toggled(on):
+            optifilm.Optifilm_SetOption(KEY, 1 if on else 0)
+            try:
+                write_cfg({KEY: '1' if on else '0'})
+            except IOError as e:
+                print('Optifilm: could not save %s (%s)' % (KEY, e))
+
+        def why():
+            QtGui.QMessageBox.information(export_window(), 'Optifilm', WHY + ('' if one_pass() else NEEDS))
+
+        def tick():
+            try:
+                dlg = export_window()
+                if dlg is None:
+                    return
+                # only there while that tab is, nothing to do before
+                ao = [c for c in dlg.findChildren(QtGui.QCheckBox) if c.isVisible() and c.text().replace('&', '') == 'Ambient Occlusion']
+                if not ao:
+                    return
+                ao = ao[0]
+                # once and kept: when PySide's object for the page goes away, ao and everything else on it is dead too
+                page = ao.parentWidget()
+                box = dlg.findChild(QtGui.QCheckBox, 'optifilmFastVolumetrics')
+                info = dlg.findChild(QtGui.QToolButton, 'optifilmFastVolumetricsInfo')
+                if box is None:
+                    box = QtGui.QCheckBox('Faster volumetric lights', page)
+                    box.setObjectName('optifilmFastVolumetrics')
+                    box.setToolTip('Faster export, slightly different looking light beams. Click the icon for details')
+                    box.setChecked(optifilm.Optifilm_GetOption(KEY) == 1)
+                    box.toggled.connect(toggled) # clicked comes without the bool here
+                    box.hide()
+                    info = QtGui.QToolButton(page)
+                    info.setObjectName('optifilmFastVolumetricsInfo')
+                    info.setIcon(info.style().standardIcon(QtGui.QStyle.SP_MessageBoxInformation))
+                    info.setIconSize(QtCore.QSize(14, 14))
+                    info.setFixedSize(20, 20)
+                    info.setAutoRaise(True)
+                    info.setStyleSheet('QToolButton { border: none; padding: 0; }')
+                    info.setCursor(QtCore.Qt.PointingHandCursor)
+                    info.setToolTip('Why is this optional?')
+                    info.clicked.connect(why)
+                    info.hide()
+                box.setEnabled(one_pass())
+                # the free space under the tab's last row, same distance as between its other rows
+                box.setFixedHeight(20)
+                box.adjustSize()
+                y = ao.y() + (ao.height() - 20) // 2 + 27
+                box.move(ao.x(), y)
+                info.move(box.x() + box.width() + 4, y)
+                box.show()
+                info.show()
+            except Exception as e:
+                timer.stop()
+                print('Optifilm: volumetric checkbox skipped (%s)' % e)
+        timer = QtCore.QTimer(menu)
+        timer.timeout.connect(tick)
+        timer.start(500)
+        return (timer, tick, toggled, why)
+
+    # Export Movie window: an MP4 entry in the Format list of Export: Movie. it carries PNG's number, so SFM renders the
+    # frames like a PNG image sequence (+ a wav when Audio is checked), videoExport makes the encoder turn them into the video
+    def add_video_format():
+        import ctypes
+        from PySide import QtCore
+        optifilm = ctypes.CDLL(DLL)
+        optifilm.Optifilm_GetOption.restype = ctypes.c_int
+        optifilm.Optifilm_VideoState.restype = ctypes.c_int
+        KEY, MP4, PNG = 'videoExport', 'MP4 (H.265)', 5
+        TIP = ("H265 .mp4, a bit faster than image sequence PNG files.")
+        now = {}
+
+        def find(dlg, *texts):
+            for c in dlg.findChildren(QtGui.QComboBox):
+                if any(c.findText(t) >= 0 for t in texts):
+                    return c
+            return None
+
+        # SFM empties and refills the format list whenever Export changes, ours goes in once its AVI is there
+        def changed(*unused):
+            kind, fmt = now['kind'], now['format']
+            if kind.currentText() == 'Movie' and fmt.findText('AVI') >= 0 and fmt.findText(MP4) < 0 and optifilm.Optifilm_VideoState() == 3:
+                fmt.addItem(MP4, PNG)
+                fmt.setItemData(fmt.count() - 1, TIP, QtCore.Qt.ToolTipRole)
+            optifilm.Optifilm_SetOption(KEY, 1 if kind.currentText() == 'Movie' and fmt.currentText() == MP4 else 0)
+
+        def closed(result):
+            on = optifilm.Optifilm_GetOption(KEY)
+            if not result:
+                optifilm.Optifilm_SetOption(KEY, now['was'])
+            elif on != now['was']:
+                try:
+                    write_cfg({KEY: str(on)})
+                except IOError as e:
+                    print('Optifilm: could not save %s (%s)' % (KEY, e))
+
+        def tick():
+            try:
+                dlg = QtGui.QApplication.activeModalWidget() or QtGui.QApplication.activeWindow()
+                if not isinstance(dlg, QtGui.QWidget) or not dlg.windowTitle().startswith('Export Movie'):
+                    return
+                if dlg.property('optifilmFormat') or optifilm.Optifilm_VideoState() == 1: # still checking, next time
+                    return
+                kind, fmt = find(dlg, 'Image Sequence'), find(dlg, 'AVI', 'PNG')
+                if kind is None or fmt is None:
+                    return
+                dlg.setProperty('optifilmFormat', True)
+                now.update(dlg=dlg, kind=kind, format=fmt, was=optifilm.Optifilm_GetOption(KEY))
+                # dlg is kept too, without it PySide drops the dropdowns
+                # the last export was an .mp4: SFM remembered PNG and shows it as an image sequence
+                again = now['was'] == 1 and kind.currentText() == 'Image Sequence' and fmt.currentText() == 'PNG'
+                kind.currentIndexChanged.connect(changed)
+                fmt.currentIndexChanged.connect(changed)
+                QtCore.QObject.connect(dlg, QtCore.SIGNAL('finished(int)'), closed) # PySide only sees a QWidget
+                if again and optifilm.Optifilm_VideoState() == 3:
+                    kind.setCurrentIndex(kind.findText('Movie'))
+                    fmt.setCurrentIndex(fmt.findText(MP4))
+                changed()
+            except Exception as e:
+                timer.stop()
+                optifilm.Optifilm_SetOption(KEY, 0)
+                print('Optifilm: MP4 format skipped (%s)' % e)
+        optifilm.Optifilm_VideoState() # starts the check, so it's done long before the window opens
+        timer = QtCore.QTimer(menu)
+        timer.timeout.connect(tick)
+        timer.start(100)
+        return (timer, tick, changed, closed, now)
+
+    # export progress window, called from its constructor: small without the picture, a checkbox brings it back
+    def progress_window():
+        import ctypes
+        from PySide import QtCore
+        optifilm = ctypes.CDLL(DLL)
+        KEY = 'exportPreview'
+        try:
+            dlg = [w for w in QtGui.QApplication.topLevelWidgets()
+                   if isinstance(w, QtGui.QWidget) and w.windowTitle().startswith('Movie Layoff') and not w.property('optifilmPreview')][0]
+            lay = dlg.layout()
+            space = lay.itemAt(0).spacerItem()  # SFM paints the picture over it
+            full = space.sizeHint()
+            fixed = QtGui.QSizePolicy.Fixed
+            dlg.setProperty('optifilmPreview', True)
+
+            def fit(on):
+                # around where its middle was, inside the screen
+                was = dlg.frameGeometry()
+                space.changeSize(full.width() if on else 480, full.height() if on else 0, fixed, fixed)
+                lay.invalidate()
+                lay.activate()
+                if dlg.isVisible():
+                    frame, screen = dlg.frameGeometry(), QtGui.QApplication.desktop().availableGeometry(was.center())
+                    frame.moveCenter(was.center())
+                    dlg.move(max(screen.left(), min(frame.left(), screen.right() - frame.width() + 1)),
+                             max(screen.top(), min(frame.top(), screen.bottom() - frame.height() + 1)))
+                dlg.update()
+
+            def toggled(on):
+                optifilm.Optifilm_SetOption(KEY, 1 if on else 0)
+                fit(on)
+                try:
+                    write_cfg({KEY: '1' if on else '0'})
+                except IOError as e:
+                    print('Optifilm: could not save %s (%s)' % (KEY, e))
+
+            box = QtGui.QCheckBox('Show preview')
+            box.setToolTip('Shows the frames while they export. The export takes a bit longer.')
+            box.setChecked(optifilm.Optifilm_GetOption(KEY) == 1)
+            box.toggled.connect(toggled)
+            lay.insertWidget(lay.count() - 1, box)  # above Cancel
+            fit(box.isChecked())
+            __main__._optifilm_progress_keep = (dlg, lay, space, box, fit, toggled)
+        except Exception as e:
+            print('Optifilm: export preview box skipped (%s)' % e)
+
     import __main__
+    __main__._optifilm_progress = progress_window
     try:
         __main__._optifilm_encoder_note = add_encoder_note()
+        __main__._optifilm_video_format = add_video_format()
+        __main__._optifilm_volumetric_box = add_volumetric_box()
     except Exception as e:
-        print('Optifilm: encoder note not added (%s)' % e)
+        print('Optifilm: export window extras not added (%s)' % e)
     __main__._optifilm_menu = menu  # keep the Python objects alive
     os.environ['OPTIFILM_MENU'] = '1'
 

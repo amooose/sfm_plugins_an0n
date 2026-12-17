@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <d3dcommon.h> // ID3DBlob (D3DCompile, loaded at runtime)
+#include <intrin.h>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -12,6 +13,7 @@
 #include "sfmDevice.h"
 #include "liveOptions.h"
 #include "volumetricSinglePass.h"
+#include "playbackFps.h"
 
 // ------------------ Handle volumetric lights in one pass (volumetricSinglePass) ------------------
 // SFM draws every volumetric light as 64 camera facing slices, each one shaded with the lightshafts shader and
@@ -27,6 +29,8 @@
 //   c41-44 world to light texture, c45-48 view proj, c49-52 inverse view proj (rows), c53-58 clip planes in world space
 //   c59 plane normal + first plane offset, c60 plane step + count, c61 viewport x, y, 2/w, 2/h
 //   c62 randrot uv change per pixel (x, y) + 1/depth texture size, s4 scene depth (INTZ)
+// volumetricFast (FAST / COMBINE): c60 zw 1/size of the small picture, c63 which pixel of each block is worked out + last x, y
+//   of the small picture, c64 block size (1 or 2), s5 the small picture
 static const char* kPS = R"HLSL(
 float4 c0 : register(c0);  float4 c1 : register(c1);  float4 c2 : register(c2);
 float4 c13 : register(c13); float4 c14 : register(c14); float4 c28 : register(c28); float4 c30 : register(c30);
@@ -35,6 +39,7 @@ float4 c37 : register(c37); float4 c38 : register(c38); float4 c39 : register(c3
 float4 w2t[4] : register(c41); float4 ivp[4] : register(c49);
 float4 clipW[6] : register(c53); float4 plane : register(c59); float4 steps : register(c60);
 float4 view : register(c61); float4 px : register(c62);
+float4 grid : register(c63); float4 block : register(c64); sampler2D smallS : register(s5);
 sampler2D cookieS : register(s0); sampler2D shadowS : register(s1); sampler2D randS : register(s2);
 sampler2D noiseS : register(s3); sampler2D depthS : register(s4);
 
@@ -60,6 +65,12 @@ float2 LightUV(float3 o, float3 d, float dk)
 float4 main(float2 vpos : VPOS) : COLOR
 {
     // d3d9: pixel i's center is at window coordinate i
+#ifdef FAST
+    // interleaved gradient noise: neighbour pixels get their slices at different, evenly spread places between two of SFM's
+    float shift = frac(52.9829189 * frac(dot(vpos, float2(0.06711056, 0.00583715))));
+    if (block.x > 1)
+        vpos = view.xy + min(vpos * block.x + grid.xy, 2 / view.zw - 1);
+#endif
     float2 ndc = float2((vpos.x - view.x) * view.z - 1, 1 - (vpos.y - view.y) * view.w);
     float3 o, d, ox, dx, oy, dy;
     Ray(ndc, o, d);
@@ -78,13 +89,50 @@ float4 main(float2 vpos : VPOS) : COLOR
     float z = tex2Dlod(depthS, float4((vpos + 0.5) * px.zw, 0, 0)).r;
     float4 s = Xf4(ivp[0], ivp[1], ivp[2], ivp[3], float4(ndc, z, 1));
     t1 = min(t1, dot(s.xyz / s.w - o, d) / dot(d, d));
+#ifdef COMBINE
+    // full size picture out of the small one: the 4 pixels around, the ones whose ray ends where ours does count the most
     if (t0 > t1) discard;
+    float2 at = (vpos - view.xy - grid.xy) / block.x, cell = floor(at), f = at - cell;
+    float3 total = 0;
+    float weights = 0;
+    for (int n = 0; n < 4; n++)
+    {
+        float2 c = float2(n % 2, n / 2);
+        float4 v = tex2Dlod(smallS, float4((clamp(cell + c, 0, grid.zw) + 0.5) * steps.zw, 0, 0));
+        float off = abs(v.w - t1) / (t1 - t0 + 1e-6) + 0.02;
+        float2 b = lerp(1 - f, f, c) + 0.001;
+        float w = b.x * b.y / (off * off);
+        total += v.xyz * w;
+        weights += w;
+    }
+    return float4(total / weights, 1);
+#else
+#ifdef FAST
+    if (t0 > t1) return float4(0, 0, 0, t1);
+#else
+    if (t0 > t1) discard;
+#endif
 
     // plane k = where dot(n, x) = first + k * step, as a range of k along the ray
     float nd = dot(plane.xyz, d), no = dot(plane.xyz, o);
     float ka = (no + nd * t0 - plane.w) / steps.x, kb = (no + nd * t1 - plane.w) / steps.x;
+#ifdef FAST
+    // the slices fill the light's box, shifted ones can need one more in front of it (the clip planes already end the ray)
+    ka -= shift; kb -= shift;
+    float k0 = max(-1, ceil(min(ka, kb))), k1 = min(steps.y, floor(max(ka, kb)));
+    if (k0 > k1) return float4(0, 0, 0, t1);
+    // everything below is a straight line along the ray: start + s * change, with s = s0 + k * ds
+    float s0 = (plane.w + shift * steps.x - no) / nd, ds = steps.x / nd;
+    float ndx = dot(plane.xyz, dx), ndy = dot(plane.xyz, dy);
+    float sx0 = (plane.w + shift * steps.x - dot(plane.xyz, ox)) / ndx, dsx = steps.x / ndx;
+    float sy0 = (plane.w + shift * steps.x - dot(plane.xyz, oy)) / ndy, dsy = steps.x / ndy;
+    float4 To = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(o, 1)), Td = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(d, 0));
+    float4 Txo = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(ox, 1)), Txd = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(dx, 0));
+    float4 Tyo = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(oy, 1)), Tyd = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(dy, 0));
+#else
     float k0 = max(0, ceil(min(ka, kb))), k1 = min(steps.y - 1, floor(max(ka, kb)));
     if (k0 > k1) discard;
+#endif
 
 #ifdef SHADOWS
     // the random rotation only depends on the pixel
@@ -95,12 +143,22 @@ float4 main(float2 vpos : VPOS) : COLOR
     float3 sum = 0;
     [loop] for (float k = k0; k <= k1; k++)
     {
+#ifdef FAST
+        float at = s0 + k * ds;
+        float3 W = o + d * at;
+        float4 T = To + Td * at;
+        float it = 1 / T.w;
+        float3 P = T.xyz * it;
+        float3 Tx = Txo.xyw + Txd.xyw * (sx0 + k * dsx), Ty = Tyo.xyw + Tyd.xyw * (sy0 + k * dsy);
+        float2 gx = Tx.xy / Tx.z - P.xy, gy = Ty.xy / Ty.z - P.xy;
+#else
         float dk = plane.w + k * steps.x;
         float3 W = o + d * ((dk - no) / nd);
         float4 T = Xf4(w2t[0], w2t[1], w2t[2], w2t[3], float4(W, 1));
         float it = 1 / T.w;
         float3 P = T.xyz * it;
         float2 gx = LightUV(ox, dx, dk) - P.xy, gy = LightUV(oy, dy, dk) - P.xy;
+#endif
 
         // uberlight shape
         float uber = 1;
@@ -142,7 +200,12 @@ float4 main(float2 vpos : VPOS) : COLOR
         col *= c0.x * (n1 * n2 - 1) + 1;
         sum += col * c30.x * 0.005;
     }
+#ifdef FAST
+    return float4(sum, t1);
+#else
     return float4(sum, 1);
+#endif
+#endif // COMBINE
 }
 )HLSL";
 
@@ -185,7 +248,7 @@ struct VolShaders
 {
     IDirect3DDevice9* device = nullptr;
     IDirect3DVertexShader9* vs = nullptr;
-    IDirect3DPixelShader9* ps[4] = {};
+    IDirect3DPixelShader9* ps[9] = {}; // 0-3 as below, 4-7 the same for volumetricFast, 8 = small picture to full size
     IDirect3DVertexDeclaration9* decl = nullptr;
     bool ok = false;
 };
@@ -194,9 +257,9 @@ static VolShaders g_shaders;
 // compiling the 4 variants takes ~1s (timed), on the main thread that was a freeze the first time a volumetric
 // light got drawn. so it runs on its own thread as soon as the option is on (boot), needs no device
 // the shader objects get made on the main thread at the first draw after that, long before a light shows up
-static std::vector<DWORD> g_vsCode, g_psCode[4];
-static HANDLE g_compileThread = nullptr;
-static volatile LONG g_compiled = 0; // 1 = done, 2 = failed
+static std::vector<DWORD> g_vsCode, g_psCode[9];
+static HANDLE g_compileThread = nullptr, g_fastThread = nullptr;
+static volatile LONG g_compiled = 0, g_fastCompiled = 0; // 1 = done, 2 = failed
 
 static DWORD WINAPI CompileThread(void*)
 {
@@ -211,8 +274,35 @@ static DWORD WINAPI CompileThread(void*)
     return 0;
 }
 
+static DWORD WINAPI FastCompileThread(void*)
+{
+    static const Macro defs[5][4] = {{{"FAST", "1"}, {nullptr, nullptr}},
+                                     {{"FAST", "1"}, {"SHADOWS", "1"}, {nullptr, nullptr}},
+                                     {{"FAST", "1"}, {"UBER", "1"}, {nullptr, nullptr}},
+                                     {{"FAST", "1"}, {"SHADOWS", "1"}, {"UBER", "1"}, {nullptr, nullptr}},
+                                     {{"COMBINE", "1"}, {nullptr, nullptr}}};
+    bool ok = true;
+    for (int v = 0; v < 5 && ok; ++v)
+        ok = Compile(kPS, "ps_3_0", defs[v], g_psCode[4 + v]);
+    InterlockedExchange(&g_fastCompiled, ok ? 1 : 2);
+    return 0;
+}
+
+// the viewport goes by Settings, movies and image sequences by the checkbox in the Export Movie window
+// posters have no checkbox, they always get the normal ones
+bool FastVolumetrics()
+{
+    if (!Opt::volumetricSinglePass)
+        return false;
+    if (SfmExporting())
+        return Opt::volumetricFastExport && SfmExportingMovie();
+    return Opt::volumetricFast;
+}
+
 static void StartCompile()
 {
+    if (!g_fastThread && (Opt::volumetricFast || Opt::volumetricFastExport))
+        g_fastThread = CreateThread(nullptr, 0, FastCompileThread, nullptr, 0, nullptr);
     if (!g_compileThread)
         g_compileThread = CreateThread(nullptr, 0, CompileThread, nullptr, 0, nullptr);
 }
@@ -234,6 +324,24 @@ static bool InitShaders(IDirect3DDevice9* dev)
         g_shaders.ok = SUCCEEDED(dev->CreatePixelShader(g_psCode[v].data(), &g_shaders.ps[v]));
     LOG("volumetrics in one pass: shaders %s\n", g_shaders.ok ? "ready" : "failed, SFM draws them itself");
     return g_shaders.ok;
+}
+
+// the volumetricFast ones, made at the first draw that wants them
+static bool InitFastShaders(IDirect3DDevice9* dev)
+{
+    static IDirect3DDevice9* device = nullptr;
+    static bool ok = false;
+    if (device == dev)
+        return ok;
+    device = dev;
+    StartCompile();
+    if (g_fastThread)
+        WaitForSingleObject(g_fastThread, INFINITE);
+    ok = g_fastCompiled == 1;
+    for (int v = 4; v < 9 && ok; ++v)
+        ok = SUCCEEDED(dev->CreatePixelShader(g_psCode[v].data(), &g_shaders.ps[v]));
+    LOG("faster volumetrics: shaders %s\n", ok ? "ready" : "failed, using the normal ones");
+    return ok;
 }
 
 // ---- which pixel shaders are SFM's lightshafts, by the names in their bytecode ----
@@ -361,6 +469,40 @@ static IDirect3DTexture9* DepthTexture(IDirect3DSurface9* bound)
     return nullptr;
 }
 
+// the half size picture a light gets drawn into first (volumetricFast), one for all of them
+static IDirect3DTexture9* g_small = nullptr;
+static IDirect3DSurface9* g_smallSurf = nullptr;
+static UINT g_smallW = 0, g_smallH = 0;
+
+static void ReleaseSmall()
+{
+    if (g_smallSurf)
+        g_smallSurf->Release();
+    if (g_small)
+        g_small->Release();
+    g_small = nullptr;
+    g_smallSurf = nullptr;
+    g_smallW = g_smallH = 0;
+}
+
+static bool SmallPicture(IDirect3DDevice9* dev, UINT w, UINT h)
+{
+    if (g_small && g_smallW >= w && g_smallH >= h)
+        return true;
+    w = w > g_smallW ? w : g_smallW;
+    h = h > g_smallH ? h : g_smallH;
+    ReleaseSmall();
+    if (FAILED(dev->CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F, D3DPOOL_DEFAULT, &g_small, nullptr)) ||
+        FAILED(g_small->GetSurfaceLevel(0, &g_smallSurf)))
+    {
+        ReleaseSmall();
+        return false;
+    }
+    g_smallW = w;
+    g_smallH = h;
+    return true;
+}
+
 // D3DPOOL_DEFAULT, has to go before a reset; SFM's own surface goes back in if ours is bound
 static void ReleaseSwaps(IDirect3DDevice9* dev)
 {
@@ -427,6 +569,34 @@ static V3 Sub(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
 static double Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
 static V3 Cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 
+// SFM's vertex buffer is write combined memory: made for writing, every normal read goes all the way there on its own
+// (17% of a 32 sample export with 5 lights, sampled). streaming loads get 64 bytes per trip, so copy it out with those first
+// returns where the first byte of src ended up in out
+static const char* CopySlowMemory(const void* src, size_t size, std::vector<__m128i>& out)
+{
+    static const bool sse41 = [] {
+        int regs[4] = {};
+        __cpuid(regs, 1);
+        return (regs[2] & (1 << 19)) != 0;
+    }();
+    // whole 16 byte blocks, the bit before and after is in the same page as the data
+    const uintptr_t first = reinterpret_cast<uintptr_t>(src) & ~uintptr_t(15);
+    const size_t lead = reinterpret_cast<uintptr_t>(src) - first;
+    const size_t blocks = (lead + size + 15) / 16;
+    out.resize(blocks);
+    if (sse41)
+    {
+        _mm_mfence(); // SFM just wrote it
+        __m128i* from = reinterpret_cast<__m128i*>(first);
+        for (size_t i = 0; i < blocks; ++i)
+            _mm_store_si128(&out[i], _mm_stream_load_si128(from + i));
+    }
+    else
+        std::memcpy(reinterpret_cast<char*>(out.data()) + lead, src, size);
+    return reinterpret_cast<const char*>(out.data()) + lead;
+}
+
+
 // the slices out of the vertex buffer: n quads of 4, all parallel, evenly spaced. false = not what we expect
 static bool ReadPlanes(IDirect3DDevice9* dev, INT base, UINT minIndex, UINT numVerts, float planeOut[4], float stepsOut[4])
 {
@@ -454,9 +624,11 @@ static bool ReadPlanes(IDirect3DDevice9* dev, INT base, UINT minIndex, UINT numV
     bool ok = stride >= 12 && SUCCEEDED(vb->Lock(offset + (base + minIndex) * stride, numVerts * stride, &data, D3DLOCK_READONLY));
     if (ok)
     {
+        std::vector<__m128i> copy;
+        const char* verts = CopySlowMemory(data, numVerts * stride, copy);
         for (UINT i = 0; i < numVerts; ++i)
         {
-            const float* p = reinterpret_cast<const float*>(static_cast<const char*>(data) + i * stride + posOffset);
+            const float* p = reinterpret_cast<const float*>(verts + i * stride + posOffset);
             pts[i] = {p[0], p[1], p[2]};
         }
         vb->Unlock();
@@ -520,7 +692,7 @@ static bool SinglePass(IDirect3DDevice9* dev, int kind, INT base, UINT minIndex,
         return false;
     }
 
-    float consts[22][4] = {}; // c41..c62
+    float consts[24][4] = {}; // c41..c64
     float vp[16], ivp[16];
     if (!ReadPlanes(dev, base, minIndex, numVerts, consts[18], consts[19]) ||
         FAILED(dev->GetVertexShaderConstantF(8, vp, 4)) || FAILED(dev->GetVertexShaderConstantF(48, consts[0], 4)) ||
@@ -554,6 +726,35 @@ static bool SinglePass(IDirect3DDevice9* dev, int kind, INT base, UINT minIndex,
     consts[21][2] = 1.0f / dd.Width;
     consts[21][3] = 1.0f / dd.Height;
 
+    // volumetricFast: half size, another pixel of each 2x2 block every sample. SFM's shadow noise seed is random per sample and
+    // 0 for the first one, so a picture with a single sample always comes out the same
+    const bool fast = FastVolumetrics() && InitFastShaders(dev);
+    const UINT smallW = (view.Width + 1) / 2, smallH = (view.Height + 1) / 2;
+    IDirect3DSurface9 *rt = nullptr, *rt1 = nullptr;
+    bool half = fast && SUCCEEDED(dev->GetRenderTarget(0, &rt)) && rt;
+    if (half && SUCCEEDED(dev->GetRenderTarget(1, &rt1)) && rt1) // more than one target, not how SFM draws these
+    {
+        rt1->Release();
+        half = false;
+    }
+    half = half && SmallPicture(dev, smallW, smallH);
+    if (fast)
+    {
+        float seed[4] = {};
+        dev->GetPixelShaderConstantF(2, seed, 1);
+        const int cell = int(std::fabs(seed[2] * 1009.0f + seed[3] * 2003.0f)) & 3;
+        if (half)
+        {
+            consts[19][2] = 1.0f / g_smallW;
+            consts[19][3] = 1.0f / g_smallH;
+            consts[22][0] = float(cell & 1);
+            consts[22][1] = float(cell >> 1);
+            consts[22][2] = float(smallW - 1);
+            consts[22][3] = float(smallH - 1);
+        }
+        consts[23][0] = half ? 2.0f : 1.0f;
+    }
+
     // save what we touch (SFM's shader api caches it), draw, put it all back
     IDirect3DPixelShader9* ps = nullptr;
     IDirect3DVertexShader9* vs = nullptr;
@@ -561,13 +762,13 @@ static bool SinglePass(IDirect3DDevice9* dev, int kind, INT base, UINT minIndex,
     IDirect3DBaseTexture9* tex4 = nullptr;
     IDirect3DVertexBuffer9* vb = nullptr;
     UINT vbOffset = 0, vbStride = 0;
-    float savedConsts[22][4];
+    float savedConsts[24][4];
     dev->GetPixelShader(&ps);
     dev->GetVertexShader(&vs);
     dev->GetVertexDeclaration(&decl);
     dev->GetTexture(4, &tex4);
     dev->GetStreamSource(0, &vb, &vbOffset, &vbStride);
-    dev->GetPixelShaderConstantF(41, savedConsts[0], 22);
+    dev->GetPixelShaderConstantF(41, savedConsts[0], 24);
     const D3DSAMPLERSTATETYPE kStates[] = {D3DSAMP_MAGFILTER, D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER, D3DSAMP_ADDRESSU,
                                            D3DSAMP_ADDRESSV, D3DSAMP_SRGBTEXTURE};
     const DWORD kOurs[] = {D3DTEXF_POINT, D3DTEXF_POINT, D3DTEXF_NONE, D3DTADDRESS_CLAMP, D3DTADDRESS_CLAMP, FALSE};
@@ -580,20 +781,66 @@ static bool SinglePass(IDirect3DDevice9* dev, int kind, INT base, UINT minIndex,
     g_setDSHook.stdcall<HRESULT>(dev, nullptr); // we read it, so it cant be the bound depth buffer too
     dev->SetRenderState(D3DRS_ZENABLE, FALSE);
     dev->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
-    dev->SetPixelShader(g_shaders.ps[kind]);
+    dev->SetPixelShader(g_shaders.ps[fast ? 4 + kind : kind]);
     dev->SetVertexShader(g_shaders.vs);
     dev->SetVertexDeclaration(g_shaders.decl);
-    dev->SetPixelShaderConstantF(41, consts[0], 22);
+    dev->SetPixelShaderConstantF(41, consts[0], 24);
     dev->SetTexture(4, depth);
     for (int i = 0; i < 6; ++i)
         dev->SetSamplerState(4, kStates[i], kOurs[i]);
     static const float quad[4][4] = {{-1, 1, 0.5f, 1}, {1, 1, 0.5f, 1}, {-1, -1, 0.5f, 1}, {1, -1, 0.5f, 1}};
-    const bool ok = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0])));
+    bool ok;
+    if (half)
+    {
+        IDirect3DBaseTexture9* tex5 = nullptr;
+        DWORD savedSampler5[6] = {}, blend = 0, colorWrite = 0, scissor = 0;
+        dev->GetTexture(5, &tex5);
+        for (int i = 0; i < 6; ++i)
+            dev->GetSamplerState(5, kStates[i], &savedSampler5[i]);
+        dev->GetRenderState(D3DRS_ALPHABLENDENABLE, &blend);
+        dev->GetRenderState(D3DRS_COLORWRITEENABLE, &colorWrite);
+        dev->GetRenderState(D3DRS_SCISSORTESTENABLE, &scissor);
+        RECT scissorRect = {};
+        dev->GetScissorRect(&scissorRect);
+
+        dev->SetTexture(5, nullptr);
+        dev->SetRenderTarget(0, g_smallSurf);
+        const D3DVIEWPORT9 smallView = {0, 0, smallW, smallH, 0.0f, 1.0f};
+        dev->SetViewport(&smallView);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
+        ok = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0])));
+
+        dev->SetRenderTarget(0, rt); // also resets the viewport + scissor rect
+        dev->SetViewport(&view);
+        dev->SetScissorRect(&scissorRect);
+        dev->SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
+        dev->SetRenderState(D3DRS_COLORWRITEENABLE, colorWrite);
+        dev->SetRenderState(D3DRS_SCISSORTESTENABLE, scissor);
+        if (ok)
+        {
+            dev->SetPixelShader(g_shaders.ps[8]);
+            dev->SetTexture(5, g_small);
+            for (int i = 0; i < 6; ++i)
+                dev->SetSamplerState(5, kStates[i], kOurs[i]);
+            ok = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0])));
+            for (int i = 0; i < 6; ++i)
+                dev->SetSamplerState(5, kStates[i], savedSampler5[i]);
+        }
+        dev->SetTexture(5, tex5);
+        if (tex5)
+            tex5->Release();
+    }
+    else
+        ok = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, quad, sizeof(quad[0])));
+    if (rt)
+        rt->Release();
 
     for (int i = 0; i < 6; ++i)
         dev->SetSamplerState(4, kStates[i], savedSampler[i]);
     dev->SetTexture(4, tex4);
-    dev->SetPixelShaderConstantF(41, savedConsts[0], 22);
+    dev->SetPixelShaderConstantF(41, savedConsts[0], 24);
     dev->SetStreamSource(0, vb, vbOffset, vbStride); // DrawPrimitiveUP clears stream 0
     dev->SetVertexDeclaration(decl);
     dev->SetVertexShader(vs);
@@ -633,6 +880,7 @@ static bool OnDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base
 
 static void OnReset(IDirect3DDevice9* dev)
 {
+    ReleaseSmall();
     ReleaseSwaps(dev);
 }
 
@@ -657,6 +905,8 @@ void RefreshVolumetricSinglePassHooks()
 {
     if (Opt::volumetricSinglePass)
         StartCompile();
+    if (!Opt::volumetricSinglePass || !(Opt::volumetricFast || Opt::volumetricFastExport))
+        ReleaseSmall();
     if (!Opt::volumetricSinglePass)
         ReleaseSwaps(GetSfmDevice());
     else if (!g_userOn)

@@ -26,8 +26,11 @@
 #include "playbackFps.h"
 #include "attrNameCache.h"
 #include "exprParseFix.h"
+#include "motionCurves.h"
+#include "multicoreRender.h"
 #include "windowCalls.h"
 #include "imageExport.h"
+#include "movieSound.h"
 #include "hookSwitch.h"
 #include <filesystem>
 #include <timeapi.h>
@@ -410,10 +413,17 @@ static void ReadOptions(Config& cfg)
     Opt::volumetricSinglePass = cfg.GetBool("volumetricSinglePass", true);
     Opt::playheadRepaintTrim = cfg.GetBool("playheadRepaintTrim", true);
     Opt::volumetricCutFix = cfg.GetBool("volumetricCutFix", true);
+    Opt::fastMotionCurves = cfg.GetBool("fastMotionCurves", true);
+    Opt::multicoreViewport = cfg.GetBool("multicoreViewport", false);
+    Opt::multicoreExport = cfg.GetBool("multicoreExport", false);
+    Opt::volumetricFast = cfg.GetBool("volumetricFast", false);
+    Opt::volumetricFastExport = cfg.GetBool("volumetricFastExport", false);
+    Opt::videoExport = cfg.GetBool("videoExport", false);
+    Opt::fastExport = cfg.GetBool("fastExport", true);
+    Opt::exportPreview = cfg.GetBool("exportPreview", false);
 }
 
-// Settings menu reads whats running from here, -1 = not a live option
-extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
+static bool* FindBool(const char* name)
 {
     struct { const char* name; bool* flag; } bools[] = {
         {"memclear", &Opt::memclear}, {"smartKeyDrag", &Opt::smartKeyDrag}, {"reduceFKLag", &Opt::reduceFKLag},
@@ -432,10 +442,22 @@ extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
         {"asyncImageExport", &Opt::asyncImageExport}, {"fastPngCompression", &Opt::fastPngCompression},
         {"externalPngEncoder", &Opt::externalPngEncoder}, {"warnOverlay", &Opt::warnOverlay},
         {"avgFpsCounter", &Opt::avgFpsCounter}, {"volumetricSinglePass", &Opt::volumetricSinglePass},
-        {"playheadRepaintTrim", &Opt::playheadRepaintTrim}, {"volumetricCutFix", &Opt::volumetricCutFix}};
+        {"playheadRepaintTrim", &Opt::playheadRepaintTrim}, {"volumetricCutFix", &Opt::volumetricCutFix},
+        {"fastMotionCurves", &Opt::fastMotionCurves},
+        {"multicoreViewport", &Opt::multicoreViewport}, {"multicoreExport", &Opt::multicoreExport},
+        {"volumetricFast", &Opt::volumetricFast}, {"volumetricFastExport", &Opt::volumetricFastExport},
+        {"videoExport", &Opt::videoExport}, {"fastExport", &Opt::fastExport}, {"exportPreview", &Opt::exportPreview}};
     for (auto& b : bools)
         if (name && strcmp(name, b.name) == 0)
-            return *b.flag ? 1 : 0;
+            return b.flag;
+    return nullptr;
+}
+
+// Settings menu reads whats running from here, -1 = not a live option
+extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
+{
+    if (const bool* flag = FindBool(name))
+        return *flag ? 1 : 0;
     if (name && strcmp(name, "smartKeyDrag_minMs") == 0)
         return Opt::smartKeyDrag_minMs;
     if (name && strcmp(name, "pathPulseHz") == 0)
@@ -584,6 +606,7 @@ static void CALLBACK F6Timer(HWND, UINT, UINT_PTR, DWORD);
 
 static void RefreshHooks()
 {
+    MulticoreTakeOver(); // some of these free textures the second thread could be drawing with
     Switch(g_QPaintDeviceHook, Opt::memclear);
     Switch(g_QPaintDeviceHook_Asset, Opt::memclear);
     Switch(g_ProcessAnimHook, Opt::stopMDLCrash);
@@ -598,12 +621,15 @@ static void RefreshHooks()
     RefreshVolumetricSinglePassHooks();
     RefreshVolumetricCutFixHooks();
     RefreshPlayheadRepaintHooks();
+    RefreshMotionCurvesHooks();
+    RefreshMulticoreRender();
     RefreshScreenFlushHooks();
     RefreshPlaybackFpsHook();
     RefreshAttrNameCacheHook();
     RefreshExprParseHook();
     RefreshWindowCallHooks();
     RefreshImageExportHooks();
+    RefreshMovieSoundHooks();
     // F6 key: thread timer, only while the option is on
     if (Opt::f6AllToggle && !g_f6Timer)
         g_f6Timer = SetTimer(nullptr, 0, 50, F6Timer);
@@ -611,6 +637,16 @@ static void RefreshHooks()
     {
         KillTimer(nullptr, g_f6Timer);
         g_f6Timer = 0;
+    }
+}
+
+// one on/off option, right away and not saved (the Export Movie window's checkbox, test scripts)
+extern "C" __declspec(dllexport) void Optifilm_SetOption(const char* name, int on)
+{
+    if (bool* flag = FindBool(name))
+    {
+        *flag = on != 0;
+        RefreshHooks();
     }
 }
 
@@ -644,8 +680,9 @@ static void SetAllOptions(bool on)
                     &Opt::uiPlaybackCap, &Opt::sfmPriority, &Opt::keepWindowDC,
                     &Opt::cacheDisplayQueries, &Opt::skipHiddenPresent, &Opt::unfocusedFullSpeed,
                     &Opt::elementViewerCap, &Opt::controlSliderCap, &Opt::cameraFovSync, &Opt::asyncImageExport,
+                    &Opt::fastExport,
                     &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix,
-                    &Opt::volumetricSinglePass})
+                    &Opt::volumetricSinglePass, &Opt::fastMotionCurves})
         *f = on;
     Opt::aoHalfResRaw = false; // only one AO mode at a time, all on = the temporal one
     ApplyTimelineBoost();
@@ -698,6 +735,8 @@ bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceF
     InstallControlSliderCap();
     InstallLockColumnRepaintFix();
     InstallPlayheadRepaintTrim();
+    InstallMotionCurves();
+    InstallMulticoreRender();
     InstallCameraMouseFix();
     InstallAOHalfRes();
     InstallVolumetricSinglePass();
@@ -716,6 +755,7 @@ bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceF
     InstallUnfocusedFullSpeed();
     InstallCameraFovSync();
     InstallImageExport();
+    InstallMovieSound();
 
     // only matters at boot, restart only
     if (cfg.GetBool("skipResMsg")) {

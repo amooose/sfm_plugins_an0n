@@ -20,7 +20,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Optifilm by an0nymooose"
-            VALUE "FileDescription", "Optifilm PNG encoder for Source Filmmaker image sequence export"
+            VALUE "FileDescription", "Optifilm PNG / H.265 encoder for Source Filmmaker exports"
             VALUE "FileVersion", VER_TEXT
             VALUE "InternalName", "optifilm_encoder"
             VALUE "LegalCopyright", "Optifilm"

@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -29,8 +29,13 @@
     <ClCompile Include="playbackFps.cpp" />
     <ClCompile Include="attrNameCache.cpp" />
     <ClCompile Include="exprParseFix.cpp" />
+    <ClCompile Include="motionCurves.cpp" />
+    <ClCompile Include="multicoreRender.cpp" />
+    <ClCompile Include="multicoreMaterials.cpp" />
     <ClCompile Include="windowCalls.cpp" />
     <ClCompile Include="imageExport.cpp" />
+    <ClCompile Include="frameReadback.cpp" />
+    <ClCompile Include="movieSound.cpp" />
     <ClCompile Include="optifilmMenu.cpp" />
     <ClCompile Include="screenFlushDefer.cpp" />
     <ClCompile Include="sfmDevice.cpp" />
@@ -57,8 +62,13 @@
     <ClInclude Include="playbackFps.h" />
     <ClInclude Include="attrNameCache.h" />
     <ClInclude Include="exprParseFix.h" />
+    <ClInclude Include="motionCurves.h" />
+    <ClInclude Include="multicoreRender.h" />
+    <ClInclude Include="multicoreMaterials.h" />
     <ClInclude Include="windowCalls.h" />
     <ClInclude Include="imageExport.h" />
+    <ClInclude Include="frameReadback.h" />
+    <ClInclude Include="movieSound.h" />
     <ClInclude Include="encoderProtocol.h" />
     <ClInclude Include="optifilmMenu.h" />
     <ClInclude Include="screenFlushDefer.h" />
@@ -70,7 +80,7 @@
     <ProjectGuid>{7C281B25-D4FB-45DC-B110-DA0A5C9FEACC}</ProjectGuid>
     <RootNamespace>scriptupload</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
-    <ProjectName>optifilm_v2</ProjectName>
+    <ProjectName>optifilm_v2r</ProjectName>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">

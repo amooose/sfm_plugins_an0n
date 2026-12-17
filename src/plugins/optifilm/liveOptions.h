@@ -8,10 +8,16 @@ inline bool memclear, smartKeyDrag, reduceFKLag, timelineFPSBoost, stopMDLCrash,
     batchMotionPath, deferScreenFlush, pathPulseLimit, editorRepaintFix, viewportPaintDedupe, cameraMouseFix,
     aoHalfRes, aoHalfResRaw, attrNameCache, fastExprParse, timerResolution1ms, uiPlaybackCap, sfmPriority,
     keepWindowDC, cacheDisplayQueries, skipHiddenPresent, unfocusedFullSpeed, elementViewerCap, controlSliderCap,
-    cameraFovSync, f6AllToggle, asyncImageExport, fastPngCompression, externalPngEncoder, warnOverlay, avgFpsCounter,
+    cameraFovSync, f6AllToggle, asyncImageExport, fastExport, fastPngCompression, externalPngEncoder, warnOverlay, avgFpsCounter,
     flashGuard, // not a setting: on with deferScreenFlush on windows 11
     flushAfterGpuSync, // hidden key, cfg only, stays: part of deferScreenFlush, where it lets the held flushes go
-    volumetricSinglePass, playheadRepaintTrim, volumetricCutFix, lockColumnRepaintFix;
+    volumetricSinglePass, playheadRepaintTrim, volumetricCutFix, lockColumnRepaintFix, fastMotionCurves,
+    multicoreViewport, // off by default, not part of F6
+    multicoreExport, // off by default, not part of F6
+    volumetricFast, // the viewport, needs volumetricSinglePass, off by default, not part of F6
+    volumetricFastExport, // same for movie / image sequence exports, the checkbox in the Export Movie window
+    videoExport, // PNG exports become one H.265 .mp4, set by Export: Movie, Format: MP4 in the Export Movie window
+    exportPreview; // the export progress window's Show preview box, off by default
 inline int smartKeyDrag_minMs = 14, pathPulseHz = 30, uiPlaybackCapHz = 60, aoResolution = 0, elementViewerCapHz = 30,
     controlSliderCapHz = 30;
 inline float aoTemporalPercent = 2.0f; // decimals allowed (0.5 - 100)

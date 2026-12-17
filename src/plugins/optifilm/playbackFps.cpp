@@ -69,6 +69,12 @@ bool SfmExporting()
     return doc && (*reinterpret_cast<bool*>(doc + kDocMovieLayoff) || *reinterpret_cast<bool*>(doc + kDocPosterLayoff));
 }
 
+bool SfmExportingMovie()
+{
+    const uintptr_t doc = Doc();
+    return doc && *reinterpret_cast<bool*>(doc + kDocMovieLayoff);
+}
+
 // -1 = not playing / not enough frames yet
 extern "C" __declspec(dllexport) double Optifilm_GetAvgFps()
 {

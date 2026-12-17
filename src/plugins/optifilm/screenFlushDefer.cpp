@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -33,6 +34,9 @@
 // holding that repaint's copy shows the white until the next frame. a window that hasnt been asked to repaint
 // in the last 100ms = one of those, its copy goes out right away. steady per frame repaints still get held
 // (letting all of them through costs ~10fps). a held copy whose surface got remade gets repainted, not dropped
+// multicoreViewport: the Present and the GPU sync run on the render thread then, flushes still belong to the main thread.
+// so the render thread only notes the times and posts a message after its sync, the main thread lets the held ones go
+// when it gets that message
 
 using fnRegionCopy = void*(__thiscall*)(void* self, const void* other);
 using fnRegionDtor = void(__thiscall*)(void* self);
@@ -116,10 +120,12 @@ static std::vector<PendingFlush*> g_pending;
 static bool g_runningPending = false;
 static int g_urgentPaint = 0; // inside a rare (expose / resize) WM_PAINT on the main thread
 static DWORD g_mainThread = 0;
-static double g_lastPresent = -1.0;
+static std::atomic<double> g_lastPresent{-1.0}; // the render thread sets these two with multicore on
 static double g_lastUiFlush = -1.0;
-static double g_lastGpuSync = -1.0;
-static HWND g_deferTimerWnd = nullptr;
+static std::atomic<double> g_lastGpuSync{-1.0};
+static std::atomic<bool> g_anyPending{false}, g_syncPosted{false};
+constexpr UINT kSyncMsg = WM_APP + 1;
+static std::atomic<HWND> g_deferTimerWnd{nullptr};
 static bool g_deferTimerArmed = false;
 static LARGE_INTEGER g_freq = {};
 
@@ -147,6 +153,7 @@ static void RunPending()
     g_lastUiFlush = Now();
     std::vector<PendingFlush*> list;
     list.swap(g_pending);
+    g_anyPending = false;
     for (PendingFlush* p : list)
     {
         void* surface = p->widget ? QWidget_windowSurface(p->widget) : nullptr;
@@ -171,8 +178,16 @@ static double CapInterval()
     return 1.0 / Opt::uiPlaybackCapHz;
 }
 
+static void RunPendingCapped();
+
 static LRESULT CALLBACK DeferTimerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == kSyncMsg)
+    {
+        g_syncPosted = false;
+        RunPendingCapped();
+        return 0;
+    }
     if (msg == WM_TIMER)
     {
         const double cap = CapInterval();
@@ -227,6 +242,7 @@ static bool DeferFlush(void* surface, void* widget, const void* region, const vo
     QRegion_copy(p->region, region);
     std::memcpy(p->offset, offset, sizeof(p->offset));
     g_pending.push_back(p);
+    g_anyPending = true;
     return true;
 }
 
@@ -299,17 +315,21 @@ static void RunPendingCapped()
 static void __fastcall hkGpuSync(void* shaderApi, void* /*edx*/)
 {
     g_gpuSyncHook.thiscall<void>(shaderApi);
-    if (GetCurrentThreadId() != g_mainThread)
-        return;
     g_lastGpuSync = Now();
-    RunPendingCapped();
+    if (GetCurrentThreadId() == g_mainThread)
+        RunPendingCapped();
+    else if (g_anyPending && !g_syncPosted.exchange(true) && !PostMessageW(g_deferTimerWnd, kSyncMsg, 0, 0))
+        g_syncPosted = false;
 }
 
 // run held flushes before each Present, unless the GPU sync is doing it
 static void BeforePresent()
 {
     if (GetCurrentThreadId() != g_mainThread)
+    {
+        g_lastPresent = Now();
         return;
+    }
     if (!g_gpuSyncHook.enabled() || Now() - g_lastGpuSync > 0.25)
         RunPendingCapped();
     g_lastPresent = Now();

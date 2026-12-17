@@ -13,9 +13,11 @@
   <ItemGroup>
     <ClCompile Include="encoder.cpp" />
     <ClCompile Include="fpng.cpp" />
+    <ClCompile Include="videoWriter.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="fpng.h" />
+    <ClInclude Include="videoWriter.h" />
     <ClInclude Include="..\optifilm\encoderProtocol.h" />
   </ItemGroup>
   <ItemGroup>
@@ -74,6 +76,8 @@
     <Link>
       <!-- windowless app (no hidden console), wmain stays the entry -->
       <SubSystem>Windows</SubSystem>
+      <!-- windows N has no media foundation, PNGs have to keep working there -->
+      <DelayLoadDLLs>mfplat.dll;mfreadwrite.dll</DelayLoadDLLs>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
     </Link>
     <!-- if the encoder is running (an export in progress) the copy fails, thats only a warning -->

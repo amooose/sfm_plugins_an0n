@@ -9,6 +9,7 @@
 #include "hookLifetime.h"
 #include "hookSwitch.h"
 #include "imageExport.h"
+#include "frameReadback.h"
 #include "encoderProtocol.h"
 #include "encoderVersion.h"
 #include "liveOptions.h"
@@ -22,6 +23,7 @@ constexpr size_t kBudget = 160u << 20; // bytes of queued + compressing images i
 constexpr int kMaxWorkers = 8;
 constexpr int kFastQuality = 85; // Qt maps png quality 0..100 to zlib level 9..0, 85 = level 1
 constexpr int kFormatRGB888 = 13; // QImage::Format_RGB888, what SFM's export uses
+constexpr int kFormatRGB32 = 4; // QImage::Format_RGB32, how frames come off the graphics card (frameReadback.cpp)
 constexpr DWORD kEncoderStallMs = 120000; // frames waiting and no answer for this long = the encoder hangs
 
 // Qt types we only pass around: QImage is vptr + painters + d (12 bytes), QString is its Data*
@@ -54,7 +56,7 @@ static fnFreeData QString_free = nullptr;
 static fnFromData QImage_fromData = nullptr; // QImage(const uchar*, w, h, bytesPerLine, format), doesnt copy the pixels
 
 static SafetyHookInline g_saveHook;
-static SafetyHookMid g_endLayoffHook;
+static SafetyHookInline g_endLayoffHook;
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_haveJob = CONDITION_VARIABLE_INIT;
@@ -92,11 +94,22 @@ static int g_recovering = 0; // frames the encoder didnt write, being written in
 static DWORD g_lastAnswer = 0; // tick of the encoder's last reply (or of the first frame sent to an idle encoder)
 constexpr int kMaxPending = 2048;
 
+// ---- one .mp4 instead of PNG files (videoExport) ----
+constexpr uintptr_t kFrameRateVarInit = 0xF32534; // bit 0 = the export looked host_framerate up
+constexpr uintptr_t kFrameRateVar = 0xF32530; // host_framerate's ConVar*, +0x2C = its float value, the export's frame rate
+static bool g_videoOn = false; // this export's frames go to a video
+static bool g_videoTried = false; // decided once per export, at its first frame
+static wchar_t g_videoPath[EncoderProtocol::kMaxPath], g_videoWav[EncoderProtocol::kMaxPath];
+static uint32_t g_videoNum = 0, g_videoDen = 0;
+static FILETIME g_videoStart = {}; // an older wav with the same name isn't this export's sound
+static int g_videoLost = 0; // frames that came back, they're PNGs now
+static bool g_videoDead = false; // the encoder went away before it finished the video, what was in there is gone
+
 // a frame the encoder has, until it answers
 struct Sent
 {
     HANDLE section; // our own handle, the pixels stay alive even if the encoder dies
-    int width, height;
+    int width, height, channels;
     void* name; // QString::Data*, we hold one reference
     int quality;
     size_t bytes;
@@ -186,12 +199,13 @@ static void QueueInProcess(const void* image, void* nameData, int quality)
 // writes a frame the encoder didnt with Qt's writer, straight out of its section (g_recovering already counts it)
 static void WriteHere(const Sent& f)
 {
-    const int stride = f.width * 3;
+    const int stride = f.width * f.channels;
     bool ok = false;
     if (void* view = QImage_fromData ? MapViewOfFile(f.section, FILE_MAP_READ, 0, 0, f.bytes) : nullptr)
     {
         QImageBox image = {};
-        QImage_fromData(image.raw, static_cast<const unsigned char*>(view), f.width, f.height, stride, kFormatRGB888);
+        QImage_fromData(image.raw, static_cast<const unsigned char*>(view), f.width, f.height, stride,
+                         f.channels == 4 ? kFormatRGB32 : kFormatRGB888);
         void* name = f.name;
         ok = g_saveHook.thiscall<bool>(image.raw, &name, static_cast<const char*>(nullptr), f.quality);
         QImage_dtor(image.raw);
@@ -215,6 +229,9 @@ static void EncoderLost(const char* why)
     const bool was = g_encoderOk;
     g_encoderOk = false;
     left.swap(g_sent);
+    std::erase_if(left, [](const auto& f) { return !f.second.section; }); // the end of a video
+    if (was && g_videoOn)
+        g_videoDead = true;
     g_recovering += int(left.size());
     g_extPending = 0;
     g_extBytes = 0;
@@ -265,13 +282,16 @@ static DWORD WINAPI ReplyReader(LPVOID)
             g_sent.erase(it);
             --g_extPending;
             g_extBytes -= f.bytes;
-            if (!r.ok)
+            if (!r.ok && f.section)
                 ++g_recovering;
+            if (!r.ok && g_videoOn)
+                ++g_videoLost;
         }
         ReleaseSRWLockExclusive(&g_lock);
-        if (known && r.ok)
+        if (known && (r.ok || !f.section)) // no section = the end of a video, nothing to write
         {
-            CloseHandle(f.section);
+            if (f.section)
+                CloseHandle(f.section);
             ReleaseName(f.name);
         }
         else if (known)
@@ -332,6 +352,37 @@ extern "C" __declspec(dllexport) int Optifilm_EncoderState()
     wchar_t exe[MAX_PATH];
     const int state = EncoderFileState(exe, MAX_PATH);
     return state ? state : 3;
+}
+
+// the Export Movie window's MP4 format asks this (ctypes): 0 = optifilm_encoder.exe isn't there / on, 1 = still checking,
+// 2 = this PC can't make H.265, 3 = yes. optifilm_encoder.exe tries it once per SFM start, in the background
+extern "C" __declspec(dllexport) int Optifilm_VideoState()
+{
+    if (Optifilm_EncoderState() != 3)
+        return 0;
+    static HANDLE check = nullptr;
+    static int state = 0;
+    if (!state)
+    {
+        wchar_t exe[MAX_PATH], cmd[MAX_PATH + 32];
+        STARTUPINFOW si = {sizeof(si)};
+        PROCESS_INFORMATION pi = {};
+        if (!EncoderPath(exe, MAX_PATH) || swprintf_s(cmd, L"\"%s\" -canencode", exe) < 0 ||
+            !CreateProcessW(exe, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+            return 0;
+        CloseHandle(pi.hThread);
+        check = pi.hProcess;
+        state = 1;
+    }
+    if (state == 1 && WaitForSingleObject(check, 0) == WAIT_OBJECT_0)
+    {
+        DWORD code = 1;
+        GetExitCodeProcess(check, &code);
+        CloseHandle(check);
+        state = code == 0 ? 3 : 2;
+        LOG("image export: H.265 encoding %s\n", state == 3 ? "works on this PC" : "isn't available on this PC");
+    }
+    return state;
 }
 
 static bool StartEncoder()
@@ -458,19 +509,114 @@ static bool PngPath(void* nameData, wchar_t* out, DWORD size)
     return n && n < size;
 }
 
-// hands one RGB888 frame to optifilm_encoder.exe, false = do it in here instead
-static bool SendToEncoder(const void* image, void* nameData, int quality)
+// 23.976 and friends are really 24000 / 1001
+static bool FrameRate(uint32_t& num, uint32_t& den)
 {
-    if (QImage_format(image) != kFormatRGB888)
+    if (!(*reinterpret_cast<const BYTE*>(ifm_base + kFrameRateVarInit) & 1))
         return false;
+    const char* var = *reinterpret_cast<const char* const*>(ifm_base + kFrameRateVar);
+    const float fps = var ? *reinterpret_cast<const float*>(var + 0x2C) : 0.0f;
+    if (!(fps >= 1.0f && fps <= 1000.0f))
+        return false;
+    const uint32_t whole = uint32_t(fps + 0.5f);
+    const float off = fps - float(whole);
+    if (off > -0.0005f && off < 0.0005f)
+        num = whole, den = 1;
+    else if (const float ntsc = fps - whole * 1000.0f / 1001.0f; whole % 6 == 0 && ntsc > -0.006f && ntsc < 0.006f)
+        num = whole * 1000, den = 1001;
+    else
+        num = uint32_t(fps * 1000.0f + 0.5f), den = 1000;
+    return true;
+}
+
+// first frame of an export: name000000.png becomes name.mp4, or name (2).mp4 ... when there already is one (SFM only asks
+// about overwriting the PNG). its sound is name.wav
+static bool StartVideo(const wchar_t* png)
+{
+    g_videoTried = true;
+    g_videoLost = 0;
+    g_videoDead = false;
+    if (!FrameRate(g_videoNum, g_videoDen))
+    {
+        LOG("image export: no frame rate found, saving PNG files instead of a video\n");
+        return false;
+    }
+    wchar_t name[EncoderProtocol::kMaxPath];
+    wcscpy_s(name, png);
+    size_t len = wcslen(name) - 4; // .png
+    for (int i = 0; i < 6 && len && name[len - 1] >= L'0' && name[len - 1] <= L'9'; ++i)
+        --len;
+    name[len] = 0;
+    if (swprintf_s(g_videoWav, L"%s.wav", name) < 0)
+        return false;
+    while (len && (name[len - 1] == L'_' || name[len - 1] == L'-' || name[len - 1] == L'.' || name[len - 1] == L' '))
+        name[--len] = 0;
+    if (!len || name[len - 1] == L'\\')
+        wcscat_s(name, L"movie");
+    if (wcslen(name) + 32 > EncoderProtocol::kMaxPath)
+        return false;
+    swprintf_s(g_videoPath, L"%s.mp4", name);
+    for (int i = 2; GetFileAttributesW(g_videoPath) != INVALID_FILE_ATTRIBUTES && i < 1000; ++i)
+        swprintf_s(g_videoPath, L"%s (%d).mp4", name, i);
+    GetSystemTimeAsFileTime(&g_videoStart);
+    LOG("image export: making a H.265 .mp4 at %u/%u fps\n", g_videoNum, g_videoDen);
+    return true;
+}
+
+// EndLayoff is through, the wav is complete: tell the encoder to finish the video and wait for it
+static void FinishVideo()
+{
+    if (g_videoOn && g_encoderOk)
+    {
+        EncoderProtocol::Request req = {};
+        req.magic = EncoderProtocol::kMagic;
+        req.flags = EncoderProtocol::kFlagVideoEnd;
+        WIN32_FILE_ATTRIBUTE_DATA wav = {};
+        if (GetFileAttributesExW(g_videoWav, GetFileExInfoStandard, &wav) && CompareFileTime(&wav.ftLastWriteTime, &g_videoStart) >= 0)
+            wcscpy_s(req.path, g_videoWav);
+        else
+            LOG("image export: no .wav from this export, the video has no sound\n");
+        AcquireSRWLockExclusive(&g_lock);
+        req.id = g_nextId++;
+        g_sent[req.id] = {};
+        ++g_extPending;
+        ReleaseSRWLockExclusive(&g_lock);
+        DWORD written = 0;
+        if (!WriteFile(g_requests, &req, sizeof(req), &written, nullptr))
+            EncoderLost("stopped answering");
+        // no time limit, a long film takes as long as copying it. the encoder ending by itself ends this too
+        AcquireSRWLockExclusive(&g_lock);
+        while (g_extPending || g_recovering)
+            SleepConditionVariableSRW(&g_spaceOrDone, &g_lock, 1000, 0);
+        ReleaseSRWLockExclusive(&g_lock);
+        LOG("image export: video %s\n", g_videoLost || g_videoDead ? "has problems" : "finished");
+        // the sound is in the video now. anything wrong = the wav stays
+        if (req.path[0] && !g_videoLost && !g_videoDead)
+            DeleteFileW(g_videoWav);
+    }
+    if (g_videoOn && g_videoDead)
+    {
+        // nothing can open a half written mp4
+        wchar_t temp[EncoderProtocol::kMaxPath];
+        wcscpy_s(temp, g_videoPath);
+        temp[wcslen(temp) - 4] = 0;
+        wcscat_s(temp, L".video.mp4");
+        DeleteFileW(temp);
+    }
+    g_videoOn = g_videoTried = false;
+}
+
+// hands one frame (3 channels = RGB, 4 = BGRX) to optifilm_encoder.exe, false = do it in here instead
+static bool SendToEncoder(const unsigned char* src, int stride, int w, int h, int channels, void* nameData, int quality)
+{
     EncoderProtocol::Request req = {};
     if (!PngPath(nameData, req.path, EncoderProtocol::kMaxPath) || !StartEncoder())
         return false;
-    const int w = QImage_width(image), h = QImage_height(image), stride = QImage_bytesPerLine(image);
-    const size_t row = size_t(w) * 3, bytes = row * h;
-    const unsigned char* src = QImage_bits(image);
+    const size_t row = size_t(w) * channels, bytes = row * h;
     if (w <= 0 || h <= 0 || !src || stride < int(row))
         return false;
+    if (!g_videoTried)
+        g_videoOn = Opt::videoExport && StartVideo(req.path);
 
     // wait for room, the encoder catches up while SFM renders
     AcquireSRWLockExclusive(&g_lock);
@@ -509,8 +655,15 @@ static bool SendToEncoder(const void* image, void* nameData, int quality)
     req.magic = EncoderProtocol::kMagic;
     req.width = uint32_t(w);
     req.height = uint32_t(h);
-    req.channels = 3;
+    req.channels = uint32_t(channels);
     req.flags = Opt::fastPngCompression ? EncoderProtocol::kFlagFast : 0;
+    if (g_videoOn)
+    {
+        req.flags = EncoderProtocol::kFlagVideo;
+        req.fpsNum = g_videoNum;
+        req.fpsDen = g_videoDen;
+        wcscpy_s(req.path, g_videoPath);
+    }
     req.sectionLo = uint32_t(reinterpret_cast<uintptr_t>(remote));
     req.sectionHi = 0;
     AcquireSRWLockExclusive(&g_lock);
@@ -524,7 +677,7 @@ static bool SendToEncoder(const void* image, void* nameData, int quality)
     req.id = g_nextId++;
     if (!g_extPending)
         g_lastAnswer = GetTickCount(); // it had nothing to answer until now
-    g_sent[req.id] = {section, w, h, nameData, quality, bytes};
+    g_sent[req.id] = {section, w, h, channels, nameData, quality, bytes};
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(nameData));
     ++g_extPending;
     g_extBytes += bytes;
@@ -561,10 +714,31 @@ static bool __fastcall hkSave(const void* image, void*, void* const* name, const
         return g_saveHook.thiscall<bool>(image, name, format, quality);
     if (Opt::fastPngCompression && quality < 0)
         quality = kFastQuality;
-    if (Opt::externalPngEncoder && SendToEncoder(image, *name, quality))
+    if (ReadbackTookFrame(*name, quality))
+        return true;
+    if (Opt::externalPngEncoder && QImage_format(image) == kFormatRGB888 &&
+        SendToEncoder(QImage_bits(image), QImage_bytesPerLine(image), QImage_width(image), QImage_height(image), 3, *name, quality))
         return true;
     QueueInProcess(image, *name, quality);
     return true;
+}
+
+// ---- frames that come off the graphics card later (frameReadback.cpp) ----
+static bool ReadbackReady()
+{
+    return Opt::asyncImageExport && Opt::externalPngEncoder && QImage_fromData && StartEncoder();
+}
+
+static void SendReadback(const ReadbackFrame& f)
+{
+    if (!f.pixels)
+        return FrameFailed("a frame couldn't be read from the graphics card");
+    if (SendToEncoder(f.pixels, f.stride, f.width, f.height, 4, f.name, f.quality))
+        return;
+    QImageBox image = {};
+    QImage_fromData(image.raw, f.pixels, f.width, f.height, f.stride, kFormatRGB32);
+    QueueInProcess(image.raw, f.name, f.quality); // copies it
+    QImage_dtor(image.raw);
 }
 
 // frames that never made it to disk, shown once SFM is back in its message loop (not from inside EndLayoff)
@@ -579,9 +753,22 @@ static void CALLBACK FailedTimer(HWND, UINT, UINT_PTR id, DWORD)
     MessageBoxW(GetActiveWindow(), text, L"Optifilm", MB_OK | MB_ICONWARNING);
 }
 
-// every queued frame on disk before SFM wraps up the export (and quits, with -sfm_autolayoff)
-static void OnEndLayoff(safetyhook::Context&)
+static void CALLBACK VideoTimer(HWND, UINT, UINT_PTR id, DWORD)
 {
+    KillTimer(nullptr, id);
+    MessageBoxW(GetActiveWindow(),
+                g_videoDead ? L"optifilm_encoder.exe stopped working during the export, so there is no video.\n\n"
+                              L"Only the frames after that were saved, as PNG files. Please export again."
+                            : L"The H.265 video couldn't be finished completely.\n\nFrames that aren't in it were saved as PNG files "
+                              L"in the same folder, and the sound is in the .wav.",
+                L"Optifilm", MB_OK | MB_ICONWARNING);
+}
+
+// every queued frame on disk before SFM wraps up the export (and quits, with -sfm_autolayoff), its wav is only complete
+// after that, so the video gets finished last
+static void __fastcall hkEndLayoff(void* self, void*, int arg)
+{
+    ReadbackExportOver();
     AcquireSRWLockExclusive(&g_lock);
     while (g_queued || g_running || g_extPending || g_recovering)
     {
@@ -589,13 +776,19 @@ static void OnEndLayoff(safetyhook::Context&)
         SleepConditionVariableSRW(&g_spaceOrDone, &g_lock, 1000, 0);
     }
     ReleaseSRWLockExclusive(&g_lock);
+    g_endLayoffHook.thiscall<void>(self, arg);
+    FinishVideo();
     StopEncoder();
 
+    const bool unattended = wcsstr(GetCommandLineW(), L"-sfm_autolayoff") != nullptr;
+    if ((g_videoLost || g_videoDead) && !unattended)
+        SetTimer(nullptr, 0, 300, &VideoTimer);
+    g_videoLost = 0;
     if (const LONG failed = InterlockedExchange(&g_failed, 0))
     {
         LOG("image export: %d frame(s) could not be written, the image sequence has gaps\n", int(failed));
         // unattended exports (-sfm_autolayoff quits when done) only get the log line, a box would hold them up
-        if (!wcsstr(GetCommandLineW(), L"-sfm_autolayoff"))
+        if (!unattended)
         {
             g_failedShown = failed;
             SetTimer(nullptr, 0, 300, &FailedTimer);
@@ -641,7 +834,7 @@ bool InstallImageExport()
         return false;
     }
     // the wait goes in first, so a queued frame can never miss it
-    g_endLayoffHook = safetyhook::create_mid(const_cast<BYTE*>(end), OnEndLayoff);
+    g_endLayoffHook = safetyhook::create_inline(const_cast<BYTE*>(end), reinterpret_cast<void*>(&hkEndLayoff));
     if (!g_endLayoffHook)
     {
         LOG("image export: hook failed, not installed\n");
@@ -655,12 +848,15 @@ bool InstallImageExport()
     LOG("image export %s (background %s, fast png %s, optifilm_encoder.exe %s)\n", g_saveHook ? "installed" : "failed",
         Opt::asyncImageExport ? "ON" : "OFF", Opt::fastPngCompression ? "ON" : "OFF",
         Opt::externalPngEncoder ? "ON" : "OFF");
+    if (g_saveHook)
+        InstallFrameReadback(&ReadbackReady, &SendReadback, &ReleaseName);
     return bool(g_saveHook);
 }
 
 // new frames take SFM's own path right away, the end of export wait stays until nothing's being written anymore
 void RefreshImageExportHooks()
 {
+    RefreshFrameReadbackHooks();
     Switch(g_saveHook, Opt::asyncImageExport);
     AcquireSRWLockShared(&g_lock);
     const bool busy = g_queued || g_running || g_extPending || g_recovering;

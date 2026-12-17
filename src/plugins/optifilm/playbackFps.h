@@ -9,3 +9,4 @@ bool SfmPlaying();
 
 // SFM is exporting a movie / image sequence / poster
 bool SfmExporting();
+bool SfmExportingMovie(); // not for posters

@@ -38,11 +38,19 @@ fontsize=14
 	**Faster graph editor key drag**: Only the newest mouse position is applied, way less lag while dragging keys.
 	**Faster timeline drawing**: Timeline numbers are right-aligned and the lower timestrip stops redrawing.
 	**Timeline playhead only repaints itself**: The timeline, motion editor and graph editor no longer redraw their whole width every frame while playing.
+	**Faster motion editor curves**: Moving a control with a lot of samples no longer lags while the motion editor is open.
+
+**Multicore rendering (experimental, off by default)**
+	**Multicore viewport**: Enables multicore rendering. Large FPS increase but potentially unstable. More FPS in the scenes when the CPU is the limit.
+	**Multicore export**: The same for movie and image sequence exports.
 
 **Export**
+	**Faster volumetric lights**: A checkbox in the Export Movie window (More Options > Render Settings) which is off by default. A lot faster with volumetric lights, but not exactly the same picture (very very similar, noise is different). Click the info icon next to it for details.
+	**MP4 (H.265)**: Export: Movie, Format: MP4 (H.265). The picture and the sound go straight into one .mp4, encoded on the graphics card.
+	**Faster export**: PNG and MP4 exports no longer wait for the graphics card on every frame, and SFM's windows stand still while it runs. Check Show preview in the progress window to see the frames. Up to ~5x faster in light scenes.
 	**Faster PNG / JPG export**: Frames are compressed on background threads instead of SFM's main thread. PNG compression was ~97% of a 4K export's time.
 	**64-bit PNG encoder**: With optifilm_resources/optifilm_encoder.exe, PNG frames are compressed by a separate program on every CPU core, outside SFM's memory limit.
-	**Fast PNG compression**: Much faster to write, bigger files, same image quality.
+	**Fast PNG compression**: Much faster to write, slightly bigger PNG files, no quality difference.
 
 **Camera**
 	**Camera uses mouse raw input (off by default)**: High polling rate mice no longer make the camera jump.
