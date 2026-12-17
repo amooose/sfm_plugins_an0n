@@ -143,14 +143,24 @@ static void CALLBACK FallbackTimer(HWND, UINT, UINT_PTR, DWORD)
 {
     KillTimer(nullptr, g_fallbackTimer);
     g_fallbackTimer = 0;
+    const DWORD now = GetTickCount();
+    bool waiting = false;
     for (ViewportState& vp : g_viewports)
     {
         if (!vp.widget || !vp.pending)
             continue;
+        // renders still coming in, the next one paints it anyway
+        if (now - vp.lastRepaint < kRendersFlowingMs)
+        {
+            waiting = true;
+            continue;
+        }
         vp.pending = false;
         vp.lastRepaint = 0; // renders stopped, let it through
         QWidget_update(vp.widget);
     }
+    if (waiting)
+        g_fallbackTimer = SetTimer(nullptr, 0, kFallbackMs, &FallbackTimer);
 }
 
 static void __fastcall hkViewportUpdate(void* widget, void* /*edx*/, const void* rect)

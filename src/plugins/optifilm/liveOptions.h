@@ -19,6 +19,7 @@ inline bool memclear, smartKeyDrag, reduceFKLag, timelineFPSBoost, stopMDLCrash,
     videoExport, // PNG exports become one H.265 .mp4, set by Export: Movie, Format: MP4 in the Export Movie window
     exportPreview; // the export progress window's Show preview box, off by default
 inline int smartKeyDrag_minMs = 14, pathPulseHz = 30, uiPlaybackCapHz = 60, aoResolution = 0, elementViewerCapHz = 30,
-    controlSliderCapHz = 30;
+    controlSliderCapHz = 30, cameraMouseSpeed = 100, // cameraMouseSpeed: % of the windows cursor speed
+    cameraMouseSmoothMs = 0; // spreads each mouse count over this many ms of frames, 0 = off
 inline float aoTemporalPercent = 2.0f; // decimals allowed (0.5 - 100)
 }

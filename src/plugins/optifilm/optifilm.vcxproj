@@ -35,6 +35,7 @@
     <ClCompile Include="windowCalls.cpp" />
     <ClCompile Include="imageExport.cpp" />
     <ClCompile Include="frameReadback.cpp" />
+    <ClCompile Include="exportWindow.cpp" />
     <ClCompile Include="movieSound.cpp" />
     <ClCompile Include="optifilmMenu.cpp" />
     <ClCompile Include="screenFlushDefer.cpp" />
@@ -68,6 +69,7 @@
     <ClInclude Include="windowCalls.h" />
     <ClInclude Include="imageExport.h" />
     <ClInclude Include="frameReadback.h" />
+    <ClInclude Include="exportWindow.h" />
     <ClInclude Include="movieSound.h" />
     <ClInclude Include="encoderProtocol.h" />
     <ClInclude Include="optifilmMenu.h" />

@@ -2,6 +2,8 @@
 #include <string>
 #include "plugin.h"
 #include "pythonBridge.h"
+#include "safetyhook.hpp"
+#include "hookLifetime.h"
 #include "optifilmMenu.h"
 
 // ------------------ Handle the Optifilm menu (Settings, Change Log) ------------------
@@ -144,6 +146,11 @@ def _of_main():
         ('#', 'Camera', ''),
         ('cameraMouseFix', 'Camera uses mouse raw input',
          "Uses the raw mouse movement for orbit / fly / look, so if your mouse is set to a high polling rate it won't make the camera jump."),
+        ('cameraMouseSpeed', 'Raw input camera speed %',
+         "100 = same speed as SFM's normal camera."),
+        ('cameraMouseSmoothMs', 'Raw input camera smoothing ms',
+         "0 = off. Spreads every mouse step over this many ms of frame. "
+         "Around 8 is a nice balance."),
         ('cameraFovSync', 'Camera FOV in sync with movement',
          "During playback and scrubbing SFM renders each frame with the camera's FOV from the frame before, "
          "so moving and zooming the camera at the same time stutters. This brings the FOV up to date before the frame is drawn."),
@@ -164,7 +171,7 @@ def _of_main():
          "(with Prevent model loader menu crashes on)."),
     ]
     # number settings, always a number box (a value of 0/1 would otherwise look like a checkbox)
-    NUMBERS = {'smartKeyDrag_minMs', 'pathPulseHz', 'uiPlaybackCapHz', 'aoTemporalPercent', 'elementViewerCapHz', 'controlSliderCapHz'}
+    NUMBERS = {'smartKeyDrag_minMs', 'pathPulseHz', 'uiPlaybackCapHz', 'aoTemporalPercent', 'elementViewerCapHz', 'controlSliderCapHz', 'cameraMouseSpeed', 'cameraMouseSmoothMs'}
     # number settings that take decimals: (min, max, step)
     DECIMALS = {'aoTemporalPercent': (0.5, 100.0, 0.5)}
     # options shown as a dropdown, the value saved is the index
@@ -176,6 +183,8 @@ def _of_main():
     SUBS = {
         'volumetricFast': 'volumetricSinglePass',
         'uiPlaybackCapHz': 'uiPlaybackCap',
+        'cameraMouseSpeed': 'cameraMouseFix',
+        'cameraMouseSmoothMs': 'cameraMouseFix',
         'aoTemporalPercent': 'aoHalfRes',
         'smartKeyDrag_minMs': 'smartKeyDrag',
         'pathPulseHz': 'pathPulseLimit',
@@ -516,26 +525,8 @@ def _of_main():
             avg = QtGui.QLabel('Avg FPS: --')
             avg.setFixedWidth(avg.fontMetrics().width('Avg FPS: 0000.0') + 8)
             sbs[0].insertPermanentWidget(0, avg)
-            # multicore next to the fps, there while it's on
-            mc = QtGui.QLabel('Multicore: ON')
-            mc.setFixedWidth(mc.fontMetrics().width('Multicore: starting') + 12)
-            mc.hide()
-            sbs[0].insertPermanentWidget(0, mc)
-            mc_shown = [None]
-            def mc_tick():
-                on = opt('multicoreViewport') == 1
-                want = None
-                if on:
-                    want = 'ON' if dll.Optifilm_MulticoreState() == 2 else 'starting'
-                if want == mc_shown[0]:
-                    return
-                mc_shown[0] = want
-                mc.setVisible(want is not None)
-                mc.setText('Multicore: %s' % want)
-                mc.setStyleSheet('color: %s; font-weight: bold' % ('#5fd35f' if want == 'ON' else '#e0a030'))
             # avgFpsCounter off (debug setting) = label hidden, nothing repaints
             def tick():
-                mc_tick()
                 if opt('avgFpsCounter') == 0:
                     if avg.isVisible():
                         avg.hide()
@@ -547,14 +538,14 @@ def _of_main():
             timer = QtCore.QTimer(avg)
             timer.timeout.connect(tick)
             timer.start(250)
-            __main__._optifilm_avgfps = (avg, timer, tick, mc, mc_tick)  # keep the Python objects alive
+            __main__._optifilm_avgfps = (avg, timer, tick)  # keep the Python objects alive
         except Exception as e:
             __main__._optifilm_avgfps = False
             print('Optifilm: Avg FPS counter not added (%s)' % e)
         return True
 
-    if not add_avg_fps(window if window is not None else top):
-        return
+    # the menu doesnt wait for the status bar, the check below keeps trying the label until it's there
+    add_avg_fps(window if window is not None else top)
     if any(plain(a.text()).startswith('Optifilm') for a in bar.actions()):
         os.environ['OPTIFILM_MENU'] = '1'
         return
@@ -791,7 +782,7 @@ def _of_main():
     # Export Movie window: an MP4 entry in the Format list of Export: Movie. it carries PNG's number, so SFM renders the
     # frames like a PNG image sequence (+ a wav when Audio is checked), videoExport makes the encoder turn them into the video
     def add_video_format():
-        import ctypes
+        import ctypes, time
         from PySide import QtCore
         optifilm = ctypes.CDLL(DLL)
         optifilm.Optifilm_GetOption.restype = ctypes.c_int
@@ -806,13 +797,18 @@ def _of_main():
                     return c
             return None
 
-        # SFM empties and refills the format list whenever Export changes, ours goes in once its AVI is there
-        def changed(*unused):
+        # right after SFM filled the format list: Movie has AVI in it, ours goes under it
+        def refilled():
             kind, fmt = now['kind'], now['format']
             if kind.currentText() == 'Movie' and fmt.findText('AVI') >= 0 and fmt.findText(MP4) < 0 and optifilm.Optifilm_VideoState() == 3:
                 fmt.addItem(MP4, PNG)
                 fmt.setItemData(fmt.count() - 1, TIP, QtCore.Qt.ToolTipRole)
-            optifilm.Optifilm_SetOption(KEY, 1 if kind.currentText() == 'Movie' and fmt.currentText() == MP4 else 0)
+
+        # SFM is about to store what's picked, also the first thing the Export button does
+        def picked():
+            on = 1 if now['kind'].currentText() == 'Movie' and now['format'].currentText() == MP4 else 0
+            if optifilm.Optifilm_GetOption(KEY) != on:
+                optifilm.Optifilm_SetOption(KEY, on)
 
         def closed(result):
             on = optifilm.Optifilm_GetOption(KEY)
@@ -824,37 +820,39 @@ def _of_main():
                 except IOError as e:
                     print('Optifilm: could not save %s (%s)' % (KEY, e))
 
-        def tick():
+        # the window was just made, it isn't shown yet
+        def opened():
+            now.clear()
+            dlg = [w for w in QtGui.QApplication.topLevelWidgets()
+                   if isinstance(w, QtGui.QWidget) and w.windowTitle().startswith('Export Movie') and not w.property('optifilmFormat')][0]
+            dlg.setProperty('optifilmFormat', True)
+            for i in range(40): # the check takes half a second, only matters right after SFM started
+                if optifilm.Optifilm_VideoState() != 1:
+                    break
+                time.sleep(0.05)
+            # dlg is kept too, without it PySide drops the dropdowns
+            now.update(dlg=dlg, kind=find(dlg, 'Image Sequence'), format=find(dlg, 'AVI', 'PNG'), was=optifilm.Optifilm_GetOption(KEY))
+            QtCore.QObject.connect(dlg, QtCore.SIGNAL('finished(int)'), closed) # PySide only sees a QWidget
+            refilled()
+            # the last export was an .mp4: SFM remembered PNG and shows it as an image sequence
+            if now['was'] == 1 and now['kind'].currentText() == 'Image Sequence' and now['format'].currentText() == 'PNG' and optifilm.Optifilm_VideoState() == 3:
+                now['kind'].setCurrentIndex(now['kind'].findText('Movie'))
+                now['format'].setCurrentIndex(now['format'].findText(MP4))
+            picked()
+
+        # exportWindow.cpp calls this
+        def event(what):
             try:
-                dlg = QtGui.QApplication.activeModalWidget() or QtGui.QApplication.activeWindow()
-                if not isinstance(dlg, QtGui.QWidget) or not dlg.windowTitle().startswith('Export Movie'):
-                    return
-                if dlg.property('optifilmFormat') or optifilm.Optifilm_VideoState() == 1: # still checking, next time
-                    return
-                kind, fmt = find(dlg, 'Image Sequence'), find(dlg, 'AVI', 'PNG')
-                if kind is None or fmt is None:
-                    return
-                dlg.setProperty('optifilmFormat', True)
-                now.update(dlg=dlg, kind=kind, format=fmt, was=optifilm.Optifilm_GetOption(KEY))
-                # dlg is kept too, without it PySide drops the dropdowns
-                # the last export was an .mp4: SFM remembered PNG and shows it as an image sequence
-                again = now['was'] == 1 and kind.currentText() == 'Image Sequence' and fmt.currentText() == 'PNG'
-                kind.currentIndexChanged.connect(changed)
-                fmt.currentIndexChanged.connect(changed)
-                QtCore.QObject.connect(dlg, QtCore.SIGNAL('finished(int)'), closed) # PySide only sees a QWidget
-                if again and optifilm.Optifilm_VideoState() == 3:
-                    kind.setCurrentIndex(kind.findText('Movie'))
-                    fmt.setCurrentIndex(fmt.findText(MP4))
-                changed()
+                if what == 'opened':
+                    opened()
+                elif now:
+                    {'refilled': refilled, 'picked': picked}[what]()
             except Exception as e:
-                timer.stop()
+                now.clear()
                 optifilm.Optifilm_SetOption(KEY, 0)
                 print('Optifilm: MP4 format skipped (%s)' % e)
         optifilm.Optifilm_VideoState() # starts the check, so it's done long before the window opens
-        timer = QtCore.QTimer(menu)
-        timer.timeout.connect(tick)
-        timer.start(100)
-        return (timer, tick, changed, closed, now)
+        return event
 
     # export progress window, called from its constructor: small without the picture, a checkbox brings it back
     def progress_window():
@@ -904,20 +902,30 @@ def _of_main():
 
     import __main__
     __main__._optifilm_progress = progress_window
-    try:
-        __main__._optifilm_encoder_note = add_encoder_note()
-        __main__._optifilm_video_format = add_video_format()
-        __main__._optifilm_volumetric_box = add_volumetric_box()
-    except Exception as e:
-        print('Optifilm: export window extras not added (%s)' % e)
+    # once per SFM run, the menu can get added again (SFM rebuilt its menu bar) but these hang off the export window
+    if not getattr(__main__, '_optifilm_extras', False):
+        __main__._optifilm_extras = True
+        try:
+            __main__._optifilm_encoder_note = add_encoder_note()
+            __main__._optifilm_export = add_video_format()
+            __main__._optifilm_volumetric_box = add_volumetric_box()
+        except Exception as e:
+            print('Optifilm: export window extras not added (%s)' % e)
     __main__._optifilm_menu = menu  # keep the Python objects alive
     os.environ['OPTIFILM_MENU'] = '1'
 
-_of_main()
+# an error here would come back on every try, print it once
+try:
+    _of_main()
+except Exception as e:
+    import __main__
+    if getattr(__main__, '_optifilm_menu_error', None) != str(e):
+        __main__._optifilm_menu_error = str(e)
+        import traceback
+        traceback.print_exc()
 )PY";
 
 static std::string g_code;
-static int g_tries = 0;
 
 static void Replace(std::string& s, const std::string& what, const std::string& with)
 {
@@ -925,21 +933,79 @@ static void Replace(std::string& s, const std::string& what, const std::string& 
         s.replace(p, what.size(), with);
 }
 
-static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD)
+static std::string MenuState()
 {
-    ++g_tries;
-    RunPythonString(g_code.c_str());
     char state[16] = {};
     GetEnvironmentVariableA("OPTIFILM_MENU", state, sizeof(state));
-    if (strcmp(state, "1") == 0)
+    return state;
+}
+
+// SFM builds its menu bar with QMenuBar::addMenu (ifm.dll, the main window's constructor, and again if it ever rebuilds
+// the menus) and puts its status bar in with QMainWindow::setStatusBar. both hooked: right after either one the script
+// runs once 0.5 s later (not inside SFM's constructor, and the menus are all in by then), it adds what's missing
+// and does nothing otherwise.
+// no polling. our own addMenu comes through here too, that run just finds the menu already there
+static SafetyHookInline g_addMenuHook, g_setStatusBarHook;
+static bool g_pending = false, g_logged = false;
+
+static void CALLBACK RunMenuScript(HWND, UINT, UINT_PTR id, DWORD)
+{
+    if (!PythonReady())
+        return; // python isnt up yet (the menu bar can come first), same timer tries again in 0.5 s
+    KillTimer(nullptr, id);
+    g_pending = false;
+    SetEnvironmentVariableA("OPTIFILM_MENU", nullptr);
+    if (!RunPythonString(g_code.c_str()))
     {
-        KillTimer(nullptr, id);
-        LOG("Optifilm menu added\n");
+        // the script itself is broken (syntax error, the traceback is in the console), trying again wont fix it
+        g_addMenuHook = {};
+        g_setStatusBarHook = {};
+        LOG("Optifilm menu not added: the menu script has an error, see the python error above\n");
+        return;
     }
-    else if (strcmp(state, "nopyside") == 0 || g_tries >= 240)
+    const std::string state = MenuState();
+    if (state == "1" && !g_logged)
+        LOG("Optifilm menu added\n");
+    else if (state == "nopyside" && !g_logged)
+        LOG("Optifilm menu not added (PySide not available)\n");
+    g_logged = g_logged || !state.empty();
+}
+
+static void Schedule()
+{
+    if (!g_pending)
+        g_pending = SetTimer(nullptr, 0, 500, RunMenuScript) != 0;
+}
+
+static void* __fastcall hkAddMenu(void* bar, void*, void* menu)
+{
+    void* action = g_addMenuHook.thiscall<void*>(bar, menu);
+    Schedule();
+    return action;
+}
+
+static void __fastcall hkSetStatusBar(void* window, void*, void* statusBar)
+{
+    g_setStatusBarHook.thiscall<void>(window, statusBar);
+    Schedule();
+}
+
+// hooks missing (another Qt build?): the old way, try every 0.5 s until the menu is in
+static void CALLBACK PollMenu(HWND, UINT, UINT_PTR id, DWORD)
+{
+    if (!PythonReady())
+        return;
+    if (!RunPythonString(g_code.c_str()))
     {
         KillTimer(nullptr, id);
-        LOG("Optifilm menu not added (%s)\n", state[0] ? "PySide not available" : "SFM's menu bar not found");
+        LOG("Optifilm menu not added: the menu script has an error, see the python error above\n");
+        return;
+    }
+    const std::string state = MenuState();
+    if (state == "1" || state == "nopyside")
+    {
+        KillTimer(nullptr, id);
+        LOG("Optifilm menu %s\n", state == "1" ? "added" : "not added (PySide not available)");
     }
 }
 
@@ -974,7 +1040,26 @@ bool InstallOptifilmMenu(const std::string& configPath)
     Replace(g_code, "%VER%", Version());
     Replace(g_code, "%DLL%", DllPath());
     SetEnvironmentVariableA("OPTIFILM_MENU", nullptr);
-    // thread timer, SFM's main thread message pump runs it
-    return SetTimer(nullptr, 0, 500, OnTimer) != 0;
+    HMODULE gui = GetModuleHandleA("QtGui4.dll");
+    void* addMenu = gui ? reinterpret_cast<void*>(GetProcAddress(gui, "?addMenu@QMenuBar@@QAEPAVQAction@@PAVQMenu@@@Z")) : nullptr;
+    void* setStatusBar = gui ? reinterpret_cast<void*>(GetProcAddress(gui, "?setStatusBar@QMainWindow@@QAEXPAVQStatusBar@@@Z")) : nullptr;
+    if (addMenu && setStatusBar)
+    {
+        g_addMenuHook = safetyhook::create_inline(addMenu, reinterpret_cast<void*>(&hkAddMenu));
+        g_setStatusBarHook = safetyhook::create_inline(setStatusBar, reinterpret_cast<void*>(&hkSetStatusBar));
+    }
+    if (g_addMenuHook && g_setStatusBarHook)
+    {
+        atexit([] {
+            ForgetIfTargetUnloaded(g_addMenuHook);
+            ForgetIfTargetUnloaded(g_setStatusBarHook);
+        });
+        Schedule(); // in case the main window is up already
+        return true;
+    }
+    g_addMenuHook = {};
+    g_setStatusBarHook = {};
+    LOG("Optifilm menu: Qt hooks not installed, looking for the menu bar every 0.5 s\n");
+    return SetTimer(nullptr, 0, 500, PollMenu) != 0; // thread timer, SFM's main thread message pump runs it
 }
 // -----------------------------------------------------------------------------

@@ -43,6 +43,11 @@ bool InitPythonBridge()
     return true;
 }
 
+bool PythonReady()
+{
+    return InitPythonBridge() && Py_IsInitialized_();
+}
+
 bool RunPythonString(const char* code)
 {
     if (!InitPythonBridge())

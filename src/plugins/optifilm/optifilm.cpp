@@ -30,6 +30,7 @@
 #include "multicoreRender.h"
 #include "windowCalls.h"
 #include "imageExport.h"
+#include "exportWindow.h"
 #include "movieSound.h"
 #include "hookSwitch.h"
 #include <filesystem>
@@ -385,6 +386,8 @@ static void ReadOptions(Config& cfg)
     Opt::lockColumnRepaintFix = cfg.GetBool("lockColumnRepaintFix", true);
     Opt::viewportPaintDedupe = cfg.GetBool("viewportPaintDedupe", true);
     Opt::cameraMouseFix = cfg.GetBool("cameraMouseFix", false);
+    Opt::cameraMouseSpeed = (std::clamp)(cfg.GetInt("cameraMouseSpeed", 100), 1, 1000);
+    Opt::cameraMouseSmoothMs = (std::clamp)(cfg.GetInt("cameraMouseSmoothMs", 0), 0, 200);
     Opt::aoHalfRes = cfg.GetBool("aoHalfRes", true);
     Opt::aoHalfResRaw = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes;
     Opt::aoTemporalPercent = float(atof(cfg.GetString("aoTemporalPercent", "2.0")));
@@ -431,7 +434,8 @@ static bool* FindBool(const char* name)
         {"batchMotionPath", &Opt::batchMotionPath},
         {"deferScreenFlush", &Opt::deferScreenFlush}, {"pathPulseLimit", &Opt::pathPulseLimit},
         {"editorRepaintFix", &Opt::editorRepaintFix}, {"viewportPaintDedupe", &Opt::viewportPaintDedupe},
-        {"cameraMouseFix", &Opt::cameraMouseFix}, {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
+        {"cameraMouseFix", &Opt::cameraMouseFix},
+        {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
         {"attrNameCache", &Opt::attrNameCache}, {"fastExprParse", &Opt::fastExprParse},
         {"timerResolution1ms", &Opt::timerResolution1ms}, {"uiPlaybackCap", &Opt::uiPlaybackCap},
         {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
@@ -470,6 +474,10 @@ extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
         return Opt::elementViewerCapHz;
     if (name && strcmp(name, "controlSliderCapHz") == 0)
         return Opt::controlSliderCapHz;
+    if (name && strcmp(name, "cameraMouseSpeed") == 0)
+        return Opt::cameraMouseSpeed;
+    if (name && strcmp(name, "cameraMouseSmoothMs") == 0)
+        return Opt::cameraMouseSmoothMs;
     return -1;
 }
 
@@ -601,8 +609,7 @@ static bool g_f6AllOn = true; // false = F6 turned everything off, the cfg value
 // every feature installs at boot, then this takes out every hook whose option(s) are off and puts back the ones
 // that are on, so a setting turned off in Settings leaves SFM's original code, no restart
 // boot, Settings (Optifilm_ApplyConfig) and F6 all end up here, all on SFM's main thread
-static UINT_PTR g_f6Timer = 0;
-static void CALLBACK F6Timer(HWND, UINT, UINT_PTR, DWORD);
+static void RefreshF6Key();
 
 static void RefreshHooks()
 {
@@ -630,14 +637,7 @@ static void RefreshHooks()
     RefreshWindowCallHooks();
     RefreshImageExportHooks();
     RefreshMovieSoundHooks();
-    // F6 key: thread timer, only while the option is on
-    if (Opt::f6AllToggle && !g_f6Timer)
-        g_f6Timer = SetTimer(nullptr, 0, 50, F6Timer);
-    else if (!Opt::f6AllToggle && g_f6Timer)
-    {
-        KillTimer(nullptr, g_f6Timer);
-        g_f6Timer = 0;
-    }
+    RefreshF6Key();
 }
 
 // one on/off option, right away and not saved (the Export Movie window's checkbox, test scripts)
@@ -670,6 +670,12 @@ extern "C" __declspec(dllexport) void Optifilm_ApplyConfig()
 
 // ------------------ Handle F6 all options on/off (f6AllToggle, for comparing) ------------------
 // first press turns everything off, next turns everything on, only while SFM is the focused window
+// used to poll the key every 50 ms from a thread timer, but WM_TIMER only comes when SFM's message queue is empty,
+// so while it was busy (playback, a drag) the timer barely ran and a quick tap fell between two looks = missed.
+// now a message hook on SFM's main thread (WH_GETMESSAGE, only that thread, only while the option is on) sees the
+// key messages it takes in (only SFM's own, so only while it's focused) and posts the toggle to a message-only window:
+// runs from the message loop, not from inside whatever PeekMessage call the key came through.
+// WH_KEYBOARD would be called less often, but only for real keyboard input, so it couldnt be tested hidden
 // doesnt touch the cfg, any Settings change or a restart puts the real values back
 static void SetAllOptions(bool on)
 {
@@ -693,18 +699,52 @@ static void SetAllOptions(bool on)
     LOG("F6: all options %s\n", on ? "ON" : "OFF");
 }
 
-static void CALLBACK F6Timer(HWND, UINT, UINT_PTR, DWORD)
+constexpr UINT kF6Toggle = WM_APP + 6;
+static HHOOK g_f6Hook = nullptr;
+static HWND g_f6Wnd = nullptr;
+
+static LRESULT CALLBACK F6WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    static bool wasDown = false;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    const bool down = Opt::f6AllToggle && pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F6) & 0x8000);
-    if (down && !wasDown)
+    if (msg == kF6Toggle)
     {
-        g_f6AllOn = !g_f6AllOn;
-        SetAllOptions(g_f6AllOn);
+        if (Opt::f6AllToggle)
+        {
+            g_f6AllOn = !g_f6AllOn;
+            SetAllOptions(g_f6AllOn);
+        }
+        return 0;
     }
-    wasDown = down;
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// PM_REMOVE = the message is really taken out (not just peeked at), lParam bit 30 = was already down (auto repeat)
+static LRESULT CALLBACK F6KeyHook(int code, WPARAM removed, LPARAM lParam)
+{
+    const MSG* m = reinterpret_cast<const MSG*>(lParam);
+    if (code == HC_ACTION && removed == PM_REMOVE && m->message == WM_KEYDOWN && m->wParam == VK_F6 && !(m->lParam & (1 << 30)))
+        PostMessageW(g_f6Wnd, kF6Toggle, 0, 0);
+    return CallNextHookEx(g_f6Hook, code, removed, lParam);
+}
+
+// only while the option is on, main thread (RefreshHooks)
+static void RefreshF6Key()
+{
+    if (!g_f6Wnd)
+    {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = F6WndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"OptifilmF6";
+        RegisterClassW(&wc);
+        g_f6Wnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    }
+    if (Opt::f6AllToggle && !g_f6Hook && g_f6Wnd)
+        g_f6Hook = SetWindowsHookExW(WH_GETMESSAGE, F6KeyHook, nullptr, GetCurrentThreadId());
+    else if (!Opt::f6AllToggle && g_f6Hook)
+    {
+        UnhookWindowsHookEx(g_f6Hook);
+        g_f6Hook = nullptr;
+    }
 }
 
 bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceFn gameServerFactory)
@@ -756,6 +796,7 @@ bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceF
     InstallCameraFovSync();
     InstallImageExport();
     InstallMovieSound();
+    InstallExportWindow();
 
     // only matters at boot, restart only
     if (cfg.GetBool("skipResMsg")) {
