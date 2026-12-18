@@ -89,6 +89,12 @@ def _of_main():
          "Much faster than SFM's AO, meant for previewing, exports always use SFM's own AO."),
         ('aoTemporalPercent', 'Temporal blend % (higher = less trailing on moving characters, more grain)',
          'Decimals allowed, 0.5 to 100.'),
+        ('aoHalfResSmooth', 'Fast preview AO (smooth, no trailing)',
+         "Same speed-up, but each frame's AO noise is blurred away on its own instead of being averaged over frames. "
+         "Nothing trails or sticks to the screen when characters move, the AO is a little softer."),
+        ('aoHalfResNew', 'Fast preview AO (new shader)',
+         "Optifilm's own AO shader instead of SFM's: follows the surface along a few screen directions, about half the work per pixel. "
+         "No frame history either, nothing trails. Looks a bit different from SFM's AO, exports still use SFM's."),
         ('aoHalfResRaw', 'Fast preview AO (raw)',
          "Same speed-up without the extra smoothing: sharper, but the AO noise stays put while things move."),
         ('aoResolution', 'Fast preview AO resolution',
@@ -177,7 +183,8 @@ def _of_main():
     # options shown as a dropdown, the value saved is the index
     CHOICES = {'aoResolution': ['Auto', 'Half', 'Full']}
     # only one of each pair can be on, checking one unchecks the other
-    EXCLUSIVE = [('aoHalfRes', 'aoHalfResRaw')]
+    EXCLUSIVE = [('aoHalfRes', 'aoHalfResRaw'), ('aoHalfRes', 'aoHalfResSmooth'), ('aoHalfResSmooth', 'aoHalfResRaw'),
+                 ('aoHalfResNew', 'aoHalfRes'), ('aoHalfResNew', 'aoHalfResSmooth'), ('aoHalfResNew', 'aoHalfResRaw')]
     # Settings window text size in px (SFM's default is 11)
     SETTINGS_FONT_PX = 14.5
     SUBS = {

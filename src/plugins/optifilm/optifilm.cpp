@@ -389,7 +389,9 @@ static void ReadOptions(Config& cfg)
     Opt::cameraMouseSpeed = (std::clamp)(cfg.GetInt("cameraMouseSpeed", 100), 1, 1000);
     Opt::cameraMouseSmoothMs = (std::clamp)(cfg.GetInt("cameraMouseSmoothMs", 0), 0, 200);
     Opt::aoHalfRes = cfg.GetBool("aoHalfRes", true);
-    Opt::aoHalfResRaw = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes;
+    Opt::aoHalfResSmooth = cfg.GetBool("aoHalfResSmooth", false) && !Opt::aoHalfRes;
+    Opt::aoHalfResNew = cfg.GetBool("aoHalfResNew", false) && !Opt::aoHalfRes && !Opt::aoHalfResSmooth;
+    Opt::aoHalfResRaw = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes && !Opt::aoHalfResSmooth && !Opt::aoHalfResNew;
     Opt::aoTemporalPercent = float(atof(cfg.GetString("aoTemporalPercent", "2.0")));
     Opt::aoResolution = cfg.GetInt("aoResolution", 0);
     Opt::attrNameCache = cfg.GetBool("attrNameCache", true);
@@ -435,7 +437,7 @@ static bool* FindBool(const char* name)
         {"deferScreenFlush", &Opt::deferScreenFlush}, {"pathPulseLimit", &Opt::pathPulseLimit},
         {"editorRepaintFix", &Opt::editorRepaintFix}, {"viewportPaintDedupe", &Opt::viewportPaintDedupe},
         {"cameraMouseFix", &Opt::cameraMouseFix},
-        {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
+        {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw}, {"aoHalfResSmooth", &Opt::aoHalfResSmooth}, {"aoHalfResNew", &Opt::aoHalfResNew},
         {"attrNameCache", &Opt::attrNameCache}, {"fastExprParse", &Opt::fastExprParse},
         {"timerResolution1ms", &Opt::timerResolution1ms}, {"uiPlaybackCap", &Opt::uiPlaybackCap},
         {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
@@ -690,7 +692,7 @@ static void SetAllOptions(bool on)
                     &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix,
                     &Opt::volumetricSinglePass, &Opt::fastMotionCurves})
         *f = on;
-    Opt::aoHalfResRaw = false; // only one AO mode at a time, all on = the temporal one
+    Opt::aoHalfResRaw = Opt::aoHalfResSmooth = Opt::aoHalfResNew = false; // only one AO mode at a time, all on = the temporal one
     ApplyTimelineBoost();
     ApplyTimerResolution();
     ApplyPriority();

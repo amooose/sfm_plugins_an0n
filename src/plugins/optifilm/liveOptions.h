@@ -6,7 +6,7 @@
 namespace Opt {
 inline bool memclear, smartKeyDrag, reduceFKLag, timelineFPSBoost, stopMDLCrash,
     batchMotionPath, deferScreenFlush, pathPulseLimit, editorRepaintFix, viewportPaintDedupe, cameraMouseFix,
-    aoHalfRes, aoHalfResRaw, attrNameCache, fastExprParse, timerResolution1ms, uiPlaybackCap, sfmPriority,
+    aoHalfRes, aoHalfResRaw, aoHalfResSmooth, aoHalfResNew, attrNameCache, fastExprParse, timerResolution1ms, uiPlaybackCap, sfmPriority,
     keepWindowDC, cacheDisplayQueries, skipHiddenPresent, unfocusedFullSpeed, elementViewerCap, controlSliderCap,
     cameraFovSync, f6AllToggle, asyncImageExport, fastExport, fastPngCompression, externalPngEncoder, warnOverlay, avgFpsCounter,
     flashGuard, // not a setting: on with deferScreenFlush on windows 11

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <vector>
@@ -129,6 +130,65 @@ static const char* kBlurPS =
     "    sum += a * w; wsum += w; }"
     "  float v = sum / wsum; return float4(v, v, v, 1); }";
 
+// smooth mode: no history at all, so nothing can trail or stay put on screen while a character moves through it
+// SFM's noise repeats every 4 pixels, a 5x5 with half weight on the outer ring gives every one of the 16 noise
+// phases the same total weight (-2 and +2 are the same phase), so the noise cancels and its centered on the pixel
+// depth weights like the tent, edges keep a bit of grain where taps get dropped
+static const char* kSmoothPS =
+    "sampler2D nd : register(s0); sampler2D ao : register(s1);"
+    "float4 c200 : register(c200); float4 c201 : register(c201); float4 c202 : register(c202);"
+    "float4 main(float2 p : VPOS) : COLOR {"
+    "  float dc = tex2Dlod(nd, float4((p + 0.5) * c201.xy, 0, 0)).w;"
+    "  float sum = 0, wsum = 0;"
+    "  [unroll] for (int y = -2; y <= 2; y++)"
+    "  [unroll] for (int x = -2; x <= 2; x++) {"
+    "    float2 q = clamp(p + float2(x, y), c202.xy, c202.zw) + 0.5;"
+    "    float a = tex2Dlod(ao, float4(q * c200.xy, 0, 0)).x;"
+    "    float t = saturate(abs(tex2Dlod(nd, float4(q * c201.xy, 0, 0)).w - dc) * c200.z);"
+    "    float w = (1.0001 - t * t * (3 - 2 * t)) * (abs(x) == 2 ? 0.5 : 1) * (abs(y) == 2 ? 0.5 : 1);"
+    "    sum += a * w; wsum += w; }"
+    "  float v = sum / wsum; return float4(v, v, v, 1); }";
+
+// new shader mode: our own AO instead of SFM's 16 random points in a sphere (most of those land in empty space)
+// walks 4 screen directions from the pixel, 3 depth reads each, and keeps the steepest surface it finds above the
+// pixel's own surface (its normal): occlusion per direction = sin^2 of that angle, the cosine weighted share of that slice
+// flat surfaces come out exactly unoccluded, 13 reads instead of 18 and a third of the math
+// ray (texcoord1) is linear over the quad, so ddx/ddy give the ray of any pixel offset for free: world = eye + ray * depth
+// directions + step jitter come from a 4x4 pattern (each of the 16 pixels its own angle), the smooth pass cancels it
+// c2 / c10 = SFM's own, c200 = (max radius in pixels, strength / 4, normal bias, 0)
+// radius c10.x / 2, even steps, strength 2, bias 0.05 and the square at the end: fitted to SFM's AO on models
+// (3 lab scenes, rms 0.045 against SFM's with its grain blurred away), so the preview stays close to what an export gives
+static const char* kOwnPS =
+    "sampler2D nd : register(s0);"
+    "float4 c2 : register(c2); float4 c10 : register(c10); float4 c200 : register(c200);"
+    "float4 main(float2 p : VPOS, float3 ray : TEXCOORD1) : COLOR {"
+    "  float4 c = tex2Dlod(nd, float4((p + 0.5) * c2.xy, 0, 0));"
+    "  float3 n = c.xyz * rsqrt(max(dot(c.xyz, c.xyz), 1e-8));"
+    "  float3 rx = ddx(ray), ry = ddy(ray);"
+    "  float R = c10.x * 0.5;"
+    "  float rpx = min(R / (length(rx) * max(c.w, 0.001)), c200.x);"
+    "  float2 f = fmod(p, 4), lo = fmod(f, 2), hi = floor(f * 0.5);"
+    "  float k = 4 * fmod(2 * lo.x + 3 * lo.y, 4) + fmod(2 * hi.x + 3 * hi.y, 4);"
+    "  float jit = frac(k * 0.4375) + 0.03125;"
+    "  float2 dir; sincos((k + 0.5) * 0.09817477, dir.y, dir.x);"
+    "  float3 P0 = ray * c.w;"
+    "  float invR2 = 1 / (R * R), occ = 0;"
+    "  [unroll] for (int s = 0; s < 4; s++) {"
+    "    float h = 0;"
+    "    [unroll] for (int j = 0; j < 3; j++) {"
+    "      float t = (j + jit) / 3;"
+    "      float2 o = floor(dir * max(t * rpx, 1) + 0.5);"
+    "      float ds = tex2Dlod(nd, float4((p + 0.5 + o) * c2.xy, 0, 0)).w;"
+    "      float3 H = (ray + o.x * rx + o.y * ry) * ds - P0;"
+    "      float l2 = dot(H, H);"
+    "      h = max(h, (dot(n, H) * rsqrt(l2 + 1e-6) - c200.z) * saturate(1 - l2 * invR2)); }"
+    "    occ += h * h;"
+    "    dir = float2(-dir.y, dir.x); }"
+    "  float ao = saturate(1 - occ * c200.y);"
+    "  ao *= ao;"
+    "  ao = lerp(1, ao, saturate(rpx - 1));"
+    "  return float4(ao, ao, ao, 1); }";
+
 // c200 = (1/halfW, 1/halfH, blend, reset), c201/c202 = like the blur
 // c203 = (SFM's ndc->uv offset, uv -> history uv scale), c204-207 = inverse view-projection rows
 // c208 = eye, c209 = eye dir, c210-213 = last frame's view-projection rows, c214 = last eye, c215 = last eye dir
@@ -203,6 +263,8 @@ struct AOShaders
     IDirect3DVertexShader9* vs = nullptr;
     IDirect3DPixelShader9* blur = nullptr;
     IDirect3DPixelShader9* temporal = nullptr; // null = no temporal, blur only
+    IDirect3DPixelShader9* smooth = nullptr; // null = smooth mode falls back to the tent
+    IDirect3DPixelShader9* own = nullptr; // null = new shader mode draws SFM's
     IDirect3DVertexDeclaration9* decl = nullptr;
     bool ok = false;
 };
@@ -213,7 +275,7 @@ static bool InitShaders(IDirect3DDevice9* dev)
     if (g_shaders.device == dev)
         return g_shaders.ok;
     g_shaders.device = dev;
-    std::vector<DWORD> vs, blur, temporal;
+    std::vector<DWORD> vs, blur, temporal, smooth, own;
     static const D3DVERTEXELEMENT9 elems[] = {{0, 0, D3DDECLTYPE_FLOAT4, D3DDECLMETHOD_DEFAULT, D3DDECLUSAGE_POSITION, 0},
                                               D3DDECL_END()};
     g_shaders.ok = Compile(kVS, "vs_3_0", vs) && Compile(kBlurPS, "ps_3_0", blur) &&
@@ -224,6 +286,10 @@ static bool InitShaders(IDirect3DDevice9* dev)
         LOG("fast preview AO: shader setup failed, AO will look grainier\n");
     else if (!Compile(kTemporalPS, "ps_3_0", temporal) || FAILED(dev->CreatePixelShader(temporal.data(), &g_shaders.temporal)))
         LOG("fast preview AO: temporal shader failed, smoothing only\n");
+    if (g_shaders.ok && (!Compile(kSmoothPS, "ps_3_0", smooth) || FAILED(dev->CreatePixelShader(smooth.data(), &g_shaders.smooth))))
+        LOG("fast preview AO: smooth shader failed, light smoothing only\n");
+    if (g_shaders.ok && (!Compile(kOwnPS, "ps_3_0", own) || FAILED(dev->CreatePixelShader(own.data(), &g_shaders.own))))
+        LOG("fast preview AO: new shader failed, using SFM's\n");
     return g_shaders.ok;
 }
 
@@ -343,7 +409,8 @@ static uint32_t g_lastTemporal = 0; // AO draw the history was last updated on, 
 static int g_histIndex = 0;
 
 // AO -> history (temporal) -> g_blur (light tent), returns the texture to upscale, null = use g_half as is
-static IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, const float c2[4], const Camera& cam, float sc)
+static IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& halfVp, const float c2[4], const Camera& cam, float sc,
+                                 bool temporal)
 {
     if (!g_blur || !InitShaders(dev))
         return nullptr;
@@ -353,7 +420,7 @@ static IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& half
 
     IDirect3DTexture9* src = g_half;
     float inv[16];
-    if (g_shaders.temporal && g_hist[0] && g_hist[1] && Invert4(cam.viewProj, inv))
+    if (temporal && g_shaders.temporal && g_hist[0] && g_hist[1] && Invert4(cam.viewProj, inv))
     {
         // fresh textures, or the mode was off for a while
         const bool reset = !g_histValid || g_lastTemporal + 1 != g_aoFrame;
@@ -394,9 +461,64 @@ static IDirect3DTexture9* Smooth(IDirect3DDevice9* dev, const D3DVIEWPORT9& half
         {c2[0] * sc, c2[1] * sc, 0, 0},
         {vpClamp[0], vpClamp[1], vpClamp[2], vpClamp[3]},
     };
-    return RunPass(dev, g_shaders.blur, g_blur, halfVp, src, nullptr, nullptr, &blurConsts[0][0], 3) ? g_blur : nullptr;
+    IDirect3DPixelShader9* blur = !temporal && g_shaders.smooth ? g_shaders.smooth : g_shaders.blur;
+    return RunPass(dev, blur, g_blur, halfVp, src, nullptr, nullptr, &blurConsts[0][0], 3) ? g_blur : nullptr;
 }
 // -----------------------------------------------------------------------------
+
+// new shader tuning, the lab can change these while it compares pictures (Optifilm_AOTune)
+static float g_aoMaxRadius = 96.0f; // full res pixels, close-ups would read all over the screen otherwise
+static float g_aoStrength = 2.0f;
+static float g_aoNormalBias = 0.05f; // low poly faces + depth precision would shade themselves without it
+
+extern "C" __declspec(dllexport) void Optifilm_AOTune(float maxRadius, float strength, float normalBias, int resolution)
+{
+    g_aoMaxRadius = maxRadius, g_aoStrength = strength, g_aoNormalBias = normalBias;
+    if (resolution >= 0)
+        Opt::aoResolution = resolution; // not saved
+}
+
+// lab: the next AO pass is drawn in every mode, one after the other on the same frame. each one's result (SFM's AO
+// target) goes to <prefix><mode>.ao (one text line: w h format, viewport, pitch, then the bytes) and gets timed:
+// 60 draws in a row, then wait for the gpu to finish them, to <prefix>bench.txt
+static char g_dumpPath[MAX_PATH] = {};
+
+extern "C" __declspec(dllexport) void Optifilm_AODump(const char* path)
+{
+    strncpy_s(g_dumpPath, path ? path : "", _TRUNCATE);
+}
+
+static void DumpTarget(IDirect3DDevice9* dev, const char* path, IDirect3DSurface9* from = nullptr)
+{
+    IDirect3DSurface9 *rt = nullptr, *mem = nullptr;
+    D3DSURFACE_DESC desc = {};
+    D3DVIEWPORT9 vp = {};
+    D3DLOCKED_RECT lr = {};
+    dev->GetViewport(&vp);
+    if (from)
+        (rt = from)->AddRef();
+    else
+        dev->GetRenderTarget(0, &rt);
+    if (rt && SUCCEEDED(rt->GetDesc(&desc)) &&
+        SUCCEEDED(dev->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &mem, nullptr)) &&
+        SUCCEEDED(dev->GetRenderTargetData(rt, mem)) && SUCCEEDED(mem->LockRect(&lr, nullptr, D3DLOCK_READONLY)))
+    {
+        FILE* f = nullptr;
+        if (fopen_s(&f, path, "wb") == 0 && f)
+        {
+            fprintf(f, "%u %u %u %lu %lu %lu %lu %d\n", desc.Width, desc.Height, unsigned(desc.Format), vp.X, vp.Y, vp.Width, vp.Height, lr.Pitch);
+            fwrite(lr.pBits, 1, size_t(lr.Pitch) * desc.Height, f);
+            fclose(f);
+        }
+        mem->UnlockRect();
+    }
+    else
+        LOG("fast preview AO: dump failed\n");
+    if (mem)
+        mem->Release();
+    if (rt)
+        rt->Release();
+}
 
 // AO at half res, false = let SFM draw it normally
 static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
@@ -447,7 +569,18 @@ static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UI
 
     // temporal mode: shift the noise pattern (cNoiseOffset, c1) every frame so the history averages it out
     // R2 sequence = evenly spread offsets frame to frame, the noise texture wraps so any offset is fine
-    const bool temporal = !Opt::aoHalfResRaw;
+    const bool temporal = Opt::aoHalfRes;
+    const bool smooth = temporal || Opt::aoHalfResSmooth || Opt::aoHalfResNew;
+    IDirect3DPixelShader9* own = Opt::aoHalfResNew && InitShaders(dev) ? g_shaders.own : nullptr;
+    IDirect3DPixelShader9* sfmPS = nullptr;
+    if (own)
+    {
+        // SFM's quad + vertex shader + constants stay, only the pixel shader is ours
+        const float ownConsts[4] = {g_aoMaxRadius / sc, g_aoStrength * 0.25f, g_aoNormalBias, 0};
+        dev->GetPixelShader(&sfmPS);
+        dev->SetPixelShader(own);
+        dev->SetPixelShaderConstantF(200, ownConsts, 1);
+    }
     float c1[4] = {};
     dev->GetPixelShaderConstantF(1, c1, 1);
     const float movedC1[4] = {c1[0] + float(std::fmod(g_aoFrame * 0.7548776662, 1.0)),
@@ -459,10 +592,16 @@ static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UI
     if (temporal)
         dev->SetPixelShaderConstantF(1, movedC1, 1);
     const HRESULT hr = SfmDrawIndexed(dev, type, base, minIndex, numVerts, startIndex, primCount);
+    if (own)
+    {
+        dev->SetPixelShader(sfmPS);
+        if (sfmPS)
+            sfmPS->Release();
+    }
     dev->SetPixelShaderConstantF(2, c2, 1);
     if (temporal)
         dev->SetPixelShaderConstantF(1, c1, 1);
-    IDirect3DTexture9* result = SUCCEEDED(hr) && temporal ? Smooth(dev, halfVp, c2, cam, float(sc)) : nullptr;
+    IDirect3DTexture9* result = SUCCEEDED(hr) && smooth ? Smooth(dev, halfVp, c2, cam, float(sc), temporal) : nullptr;
     dev->SetRenderTarget(0, rt);
     dev->SetViewport(&vp);
 
@@ -486,6 +625,81 @@ static bool HalfResAO(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UI
     return true;
 }
 
+static void WaitForGpu(IDirect3DDevice9* dev)
+{
+    IDirect3DQuery9* q = nullptr;
+    if (FAILED(dev->CreateQuery(D3DQUERYTYPE_EVENT, &q)) || !q)
+        return;
+    q->Issue(D3DISSUE_END);
+    while (q->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE)
+        Sleep(0);
+    q->Release();
+}
+
+static void LabCapture(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
+                       UINT primCount)
+{
+    char prefix[MAX_PATH], path[MAX_PATH];
+    strcpy_s(prefix, g_dumpPath);
+    g_dumpPath[0] = 0;
+    // raw at full res = SFM's own draw. temporal isnt here, its history would be nonsense in a loop like this
+    struct { const char* name; bool* flag; int res; } modes[] = {
+        {"sfm", nullptr, 2}, {"smooth_full", &Opt::aoHalfResSmooth, 2}, {"new_full", &Opt::aoHalfResNew, 2},
+        {"raw_half", &Opt::aoHalfResRaw, 1}, {"smooth_half", &Opt::aoHalfResSmooth, 1}, {"new_half", &Opt::aoHalfResNew, 1}};
+    bool* flags[] = {&Opt::aoHalfRes, &Opt::aoHalfResSmooth, &Opt::aoHalfResNew, &Opt::aoHalfResRaw};
+    const bool saved[] = {*flags[0], *flags[1], *flags[2], *flags[3]};
+    const int savedRes = Opt::aoResolution;
+    FILE* bench = nullptr;
+    sprintf_s(path, "%sbench.txt", prefix);
+    fopen_s(&bench, path, "w");
+    LARGE_INTEGER freq, t0, t1;
+    QueryPerformanceFrequency(&freq);
+    // what SFM hands its AO shader: the constants and the normal + depth buffer, enough to redo the pass outside SFM
+    float consts[27][4] = {};
+    dev->GetPixelShaderConstantF(0, &consts[0][0], 27);
+    if (bench)
+        for (int i = 0; i < 27; ++i)
+            fprintf(bench, "c%d %.9g %.9g %.9g %.9g\n", i, consts[i][0], consts[i][1], consts[i][2], consts[i][3]);
+    IDirect3DBaseTexture9* ndBase = nullptr;
+    IDirect3DTexture9* nd = nullptr;
+    IDirect3DSurface9* ndSurf = nullptr;
+    if (SUCCEEDED(dev->GetTexture(0, &ndBase)) && ndBase && SUCCEEDED(ndBase->QueryInterface(__uuidof(IDirect3DTexture9), reinterpret_cast<void**>(&nd))) &&
+        SUCCEEDED(nd->GetSurfaceLevel(0, &ndSurf)))
+    {
+        sprintf_s(path, "%snd.nd", prefix);
+        DumpTarget(dev, path, ndSurf);
+    }
+    for (IUnknown* u : {static_cast<IUnknown*>(ndSurf), static_cast<IUnknown*>(nd), static_cast<IUnknown*>(ndBase)})
+        if (u)
+            u->Release();
+    for (const auto& m : modes)
+    {
+        for (bool* f : flags)
+            *f = f == m.flag;
+        Opt::aoResolution = m.res;
+        const auto draw = [&] {
+            if (!m.flag || !HalfResAO(dev, type, base, minIndex, numVerts, startIndex, primCount))
+                SfmDrawIndexed(dev, type, base, minIndex, numVerts, startIndex, primCount);
+        };
+        draw();
+        sprintf_s(path, "%s%s.ao", prefix, m.name);
+        DumpTarget(dev, path);
+        WaitForGpu(dev);
+        QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 60; ++i)
+            draw();
+        WaitForGpu(dev);
+        QueryPerformanceCounter(&t1);
+        if (bench)
+            fprintf(bench, "%s %.3f ms\n", m.name, double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) / 60.0);
+    }
+    if (bench)
+        fclose(bench);
+    for (int i = 0; i < 4; ++i)
+        *flags[i] = saved[i];
+    Opt::aoResolution = savedRes;
+}
+
 // true = we drew it, false = SFM's own draw runs
 static bool OnDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base, UINT minIndex, UINT numVerts, UINT startIndex,
                           UINT primCount)
@@ -501,7 +715,9 @@ static bool OnDrawIndexed(IDirect3DDevice9* dev, D3DPRIMITIVETYPE type, INT base
             if (ao)
             {
                 // exports always get SFM's own AO
-                const bool on = (Opt::aoHalfRes || Opt::aoHalfResRaw) && !SfmExporting();
+                const bool on = (Opt::aoHalfRes || Opt::aoHalfResSmooth || Opt::aoHalfResNew || Opt::aoHalfResRaw) && !SfmExporting();
+                if (g_dumpPath[0])
+                    LabCapture(dev, type, base, minIndex, numVerts, startIndex, primCount);
                 if (on && HalfResAO(dev, type, base, minIndex, numVerts, startIndex, primCount))
                     return true;
                 if (on && !g_failLogged)
@@ -531,7 +747,7 @@ bool InstallAOHalfRes()
 // off = our textures go (main thread, same as the draws) and we're out of the device hooks
 void RefreshAOHalfResHooks()
 {
-    const bool on = Opt::aoHalfRes || Opt::aoHalfResRaw;
+    const bool on = Opt::aoHalfRes || Opt::aoHalfResSmooth || Opt::aoHalfResNew || Opt::aoHalfResRaw;
     if (!on)
         ReleaseHalf();
     else if (!g_userOn)
