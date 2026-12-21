@@ -404,7 +404,7 @@ static void ReadOptions(Config& cfg)
     Opt::skipHiddenPresent = cfg.GetBool("skipHiddenPresent", true);
     Opt::unfocusedFullSpeed = cfg.GetBool("unfocusedFullSpeed", true);
     Opt::cameraFovSync = cfg.GetBool("cameraFovSync", true);
-    Opt::fastModelPicker = cfg.GetBool("fastModelPicker", true);
+    Opt::fastModelPicker = cfg.GetBool("fastModelPicker", false);
     Opt::elementViewerCap = cfg.GetBool("elementViewerCap", true);
     Opt::elementViewerCapHz = cfg.GetInt("elementViewerCapHz", 30);
     Opt::controlSliderCap = cfg.GetBool("controlSliderCap", true);

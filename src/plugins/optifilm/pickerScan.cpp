@@ -167,12 +167,11 @@ static void List(const std::string& rel, Folder& folder)
                 child.pathsKnown = true;
                 child.inPaths.push_back(i);
             }
-            // a folder that's in several search paths is listed once, like the filesystem does. listed again, SFM
-            // walks it again with everything in it, per level, until its folder tree overflows (CUtlNTree overflow)
-            if (e.dir && !folder.folders.emplace(Lower(e.name), true).second)
+            // a folder or file that's in several search paths is listed once, the first one, like the filesystem does
+            // (check mode, 2026-12-21: copies listed gave 46536 models where SFM has 34784). folders listed again also
+            // make SFM walk them again with everything in it, per level, until its folder tree overflows (CUtlNTree overflow)
+            if (e.dir ? !folder.folders.emplace(Lower(e.name), true).second : !folder.firstFile.emplace(Lower(e.name), i).second)
                 continue;
-            if (!e.dir)
-                folder.firstFile.emplace(Lower(e.name), i);
             folder.entries.push_back(std::move(e));
         } while (FindNextFileW(h, &fd));
         FindClose(h);

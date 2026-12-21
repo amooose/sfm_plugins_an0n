@@ -157,7 +157,7 @@ def _of_main():
         ('#', 'Stability and misc', ''),
         ('fastModelPicker', 'Faster model picker loading',
          "The first time the model picker opens, SFM goes through every model file a little bit each frame and asks for each one which "
-         "folder it's in. This lists the files in one go instead instead of waiting on frames. Can cause your model viewer to stay black for a bit."),
+         "folder it's in. This lists each folder's files directly instead, so the list fills much faster. Off by default."),
         ('memclear', 'Free memory after model viewer closure',
          "Unloads unused materials when the model viewer is closed."),
         ('stopMDLCrash', 'Prevent model loader menu crashes',
