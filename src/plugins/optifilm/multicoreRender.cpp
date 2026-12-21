@@ -287,6 +287,42 @@ static bool InstallMorphHook()
 }
 // -----------------------------------------------------------------------------
 
+// ------------------ Handle the hang with a vgui window open (model picker) and multicore on ------------------
+// SFM's vgui windows inside Qt (the model picker and the other pickers) draw themselves with a whole engine frame of
+// their own: GetRenderContext + BeginRender, BeginFrame, draw, EndFrame, SwapBuffers, and only then EndRender
+// with the queued mode EndFrame hands the frame to the second thread in the middle of that, so the real BeginRender
+// is drawn in one frame and its EndRender in a later one. the real BeginRender takes materialsystem's render lock
+// (materialsystem.dll+0x108A70, only the thread that has it can take it again) on whatever pool thread drew that
+// frame. once the next frame lands on another pool thread it waits for the lock forever, and the main thread waits for it
+// (user's dump 2026-12-21: lock with pool thread 37440 at depth 1, the frame on thread 64792 spinning in its first
+// BeginRender, the EndRender queued first in the frame after. gelab mc_hold.py + mctrace.cpp: every picker paint
+// leaves a pair over a frame boundary, begin at ifm+0x1265F0, end at ifm+0x1267AF)
+// SFM does the same as for anything else that touches the device from the main thread: one thread for that paint, the
+// widget's own EndFrame stays on one thread too (ForceSingleThreaded holds it to one until an EndFrame), and the
+// viewport is back on two a frame later
+constexpr uintptr_t kVguiPaint = 0x126540; // ifm.dll, CQVGUIInnerPanelWidget, draws its vgui panel, thiscall()
+
+static SafetyHookInline g_vguiPaintHook;
+
+static void __fastcall hkVguiPaint(void* widget)
+{
+    MulticoreTakeOver();
+    g_vguiPaintHook.unsafe_thiscall<void>(widget);
+}
+
+static bool InstallVguiPaintHook()
+{
+    const uintptr_t ifm = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"ifm.dll"));
+    static const BYTE kPaintStart[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x30, 0xA1};
+    if (!ifm || memcmp(reinterpret_cast<void*>(ifm + kVguiPaint), kPaintStart, sizeof(kPaintStart)) != 0)
+        return false;
+    g_vguiPaintHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm + kVguiPaint), reinterpret_cast<void*>(&hkVguiPaint),
+                                                safetyhook::InlineHook::StartDisabled);
+    atexit([] { ForgetIfTargetUnloaded(g_vguiPaintHook); });
+    return static_cast<bool>(g_vguiPaintHook);
+}
+// -----------------------------------------------------------------------------
+
 static void SetQueueMode(int mode)
 {
     *reinterpret_cast<int*>(*reinterpret_cast<uintptr_t*>(g_matsys + kQueueModeVar) + 48) = mode;
@@ -373,6 +409,11 @@ void InstallMulticoreRender()
     if (!InstallMorphHook())
     {
         LOG("multicore viewport: studiorender.dll doesn't match, models with flexes would crash, not installed\n");
+        return;
+    }
+    if (!InstallVguiPaintHook())
+    {
+        LOG("multicore viewport: ifm.dll doesn't match, the model picker would hang it, not installed\n");
         return;
     }
     if (!InstallExportHooks())
@@ -534,7 +575,10 @@ void RefreshMulticoreRender()
         return;
     Switch(g_mapLoadHook, Opt::multicoreViewport);
     if (Opt::multicoreViewport || Opt::multicoreExport)
+    {
         Switch(g_morphHook, true); // stays in, same reason as the two below
+        Switch(g_vguiPaintHook, true); // same, only does something while the queued mode is on
+    }
     if (Opt::multicoreViewport)
     {
         // these two stay in after turning it off, SFM only leaves the queued mode at the end of the next frame
