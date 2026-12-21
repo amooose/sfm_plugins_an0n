@@ -6,9 +6,9 @@
 namespace Opt {
 inline bool memclear, smartKeyDrag, reduceFKLag, timelineFPSBoost, stopMDLCrash,
     batchMotionPath, deferScreenFlush, pathPulseLimit, editorRepaintFix, viewportPaintDedupe, cameraMouseFix,
-    aoHalfRes, aoHalfResRaw, aoHalfResSmooth, aoHalfResNew, attrNameCache, fastExprParse, timerResolution1ms, uiPlaybackCap, sfmPriority,
+    aoHalfRes, aoHalfResRaw, attrNameCache, fastExprParse, timerResolution1ms, uiPlaybackCap, sfmPriority,
     keepWindowDC, cacheDisplayQueries, skipHiddenPresent, unfocusedFullSpeed, elementViewerCap, controlSliderCap,
-    cameraFovSync, f6AllToggle, asyncImageExport, fastExport, fastPngCompression, externalPngEncoder, warnOverlay, avgFpsCounter,
+    cameraFovSync, fastModelPicker, f6AllToggle, asyncImageExport, fastExport, fastPngCompression, externalPngEncoder, warnOverlay, avgFpsCounter,
     flashGuard, // not a setting: on with deferScreenFlush on windows 11
     flushAfterGpuSync, // hidden key, cfg only, stays: part of deferScreenFlush, where it lets the held flushes go
     volumetricSinglePass, playheadRepaintTrim, volumetricCutFix, lockColumnRepaintFix, fastMotionCurves,
@@ -20,6 +20,6 @@ inline bool memclear, smartKeyDrag, reduceFKLag, timelineFPSBoost, stopMDLCrash,
     exportPreview; // the export progress window's Show preview box, off by default
 inline int smartKeyDrag_minMs = 14, pathPulseHz = 30, uiPlaybackCapHz = 60, aoResolution = 0, elementViewerCapHz = 30,
     controlSliderCapHz = 30, cameraMouseSpeed = 100, // cameraMouseSpeed: % of the windows cursor speed
-    cameraMouseSmoothMs = 0; // spreads each mouse count over this many ms of frames, 0 = off
+    cameraMouseSmoothMs = 6; // spreads each mouse count over this many ms of frames, 0 = off
 inline float aoTemporalPercent = 2.0f; // decimals allowed (0.5 - 100)
 }

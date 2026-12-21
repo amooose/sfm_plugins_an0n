@@ -16,6 +16,7 @@
 #include "repaintFixes.h"
 #include "playheadRepaint.h"
 #include "cameraMouseFix.h"
+#include "pickerScan.h"
 #include "aoHalfRes.h"
 #include "volumetricSinglePass.h"
 #include "volumetricCutFix.h"
@@ -385,13 +386,11 @@ static void ReadOptions(Config& cfg)
     Opt::editorRepaintFix = cfg.GetBool("editorRepaintFix");
     Opt::lockColumnRepaintFix = cfg.GetBool("lockColumnRepaintFix", true);
     Opt::viewportPaintDedupe = cfg.GetBool("viewportPaintDedupe", true);
-    Opt::cameraMouseFix = cfg.GetBool("cameraMouseFix", false);
+    Opt::cameraMouseFix = cfg.GetBool("cameraMouseFix", true);
     Opt::cameraMouseSpeed = (std::clamp)(cfg.GetInt("cameraMouseSpeed", 100), 1, 1000);
-    Opt::cameraMouseSmoothMs = (std::clamp)(cfg.GetInt("cameraMouseSmoothMs", 0), 0, 200);
+    Opt::cameraMouseSmoothMs = (std::clamp)(cfg.GetInt("cameraMouseSmoothMs", 6), 0, 200);
     Opt::aoHalfRes = cfg.GetBool("aoHalfRes", true);
-    Opt::aoHalfResSmooth = cfg.GetBool("aoHalfResSmooth", false) && !Opt::aoHalfRes;
-    Opt::aoHalfResNew = cfg.GetBool("aoHalfResNew", false) && !Opt::aoHalfRes && !Opt::aoHalfResSmooth;
-    Opt::aoHalfResRaw = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes && !Opt::aoHalfResSmooth && !Opt::aoHalfResNew;
+    Opt::aoHalfResRaw = cfg.GetBool("aoHalfResRaw", false) && !Opt::aoHalfRes;
     Opt::aoTemporalPercent = float(atof(cfg.GetString("aoTemporalPercent", "2.0")));
     Opt::aoResolution = cfg.GetInt("aoResolution", 0);
     Opt::attrNameCache = cfg.GetBool("attrNameCache", true);
@@ -405,6 +404,7 @@ static void ReadOptions(Config& cfg)
     Opt::skipHiddenPresent = cfg.GetBool("skipHiddenPresent", true);
     Opt::unfocusedFullSpeed = cfg.GetBool("unfocusedFullSpeed", true);
     Opt::cameraFovSync = cfg.GetBool("cameraFovSync", true);
+    Opt::fastModelPicker = cfg.GetBool("fastModelPicker", true);
     Opt::elementViewerCap = cfg.GetBool("elementViewerCap", true);
     Opt::elementViewerCapHz = cfg.GetInt("elementViewerCapHz", 30);
     Opt::controlSliderCap = cfg.GetBool("controlSliderCap", true);
@@ -437,14 +437,14 @@ static bool* FindBool(const char* name)
         {"deferScreenFlush", &Opt::deferScreenFlush}, {"pathPulseLimit", &Opt::pathPulseLimit},
         {"editorRepaintFix", &Opt::editorRepaintFix}, {"viewportPaintDedupe", &Opt::viewportPaintDedupe},
         {"cameraMouseFix", &Opt::cameraMouseFix},
-        {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw}, {"aoHalfResSmooth", &Opt::aoHalfResSmooth}, {"aoHalfResNew", &Opt::aoHalfResNew},
+        {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
         {"attrNameCache", &Opt::attrNameCache}, {"fastExprParse", &Opt::fastExprParse},
         {"timerResolution1ms", &Opt::timerResolution1ms}, {"uiPlaybackCap", &Opt::uiPlaybackCap},
         {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
         {"cacheDisplayQueries", &Opt::cacheDisplayQueries}, {"skipHiddenPresent", &Opt::skipHiddenPresent},
         {"unfocusedFullSpeed", &Opt::unfocusedFullSpeed}, {"elementViewerCap", &Opt::elementViewerCap},
         {"controlSliderCap", &Opt::controlSliderCap}, {"lockColumnRepaintFix", &Opt::lockColumnRepaintFix},
-        {"cameraFovSync", &Opt::cameraFovSync}, {"f6AllToggle", &Opt::f6AllToggle},
+        {"cameraFovSync", &Opt::cameraFovSync}, {"fastModelPicker", &Opt::fastModelPicker}, {"f6AllToggle", &Opt::f6AllToggle},
         {"asyncImageExport", &Opt::asyncImageExport}, {"fastPngCompression", &Opt::fastPngCompression},
         {"externalPngEncoder", &Opt::externalPngEncoder}, {"warnOverlay", &Opt::warnOverlay},
         {"avgFpsCounter", &Opt::avgFpsCounter}, {"volumetricSinglePass", &Opt::volumetricSinglePass},
@@ -636,6 +636,7 @@ static void RefreshHooks()
     RefreshPlaybackFpsHook();
     RefreshAttrNameCacheHook();
     RefreshExprParseHook();
+    RefreshPickerScan();
     RefreshWindowCallHooks();
     RefreshImageExportHooks();
     RefreshMovieSoundHooks();
@@ -687,12 +688,12 @@ static void SetAllOptions(bool on)
                     &Opt::attrNameCache, &Opt::fastExprParse, &Opt::timerResolution1ms,
                     &Opt::uiPlaybackCap, &Opt::sfmPriority, &Opt::keepWindowDC,
                     &Opt::cacheDisplayQueries, &Opt::skipHiddenPresent, &Opt::unfocusedFullSpeed,
-                    &Opt::elementViewerCap, &Opt::controlSliderCap, &Opt::cameraFovSync, &Opt::asyncImageExport,
+                    &Opt::elementViewerCap, &Opt::controlSliderCap, &Opt::cameraFovSync, &Opt::fastModelPicker, &Opt::asyncImageExport,
                     &Opt::fastExport,
                     &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix,
                     &Opt::volumetricSinglePass, &Opt::fastMotionCurves})
         *f = on;
-    Opt::aoHalfResRaw = Opt::aoHalfResSmooth = Opt::aoHalfResNew = false; // only one AO mode at a time, all on = the temporal one
+    Opt::aoHalfResRaw = false; // only one AO mode at a time, all on = the temporal one
     ApplyTimelineBoost();
     ApplyTimerResolution();
     ApplyPriority();
@@ -791,6 +792,7 @@ bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceF
     InstallPlaybackFps();
     InstallAttrNameCache();
     InstallExprParseFix();
+    InstallPickerScan();
     ApplyTimerResolution();
     ApplyPriority();
     InstallWindowCallFixes();

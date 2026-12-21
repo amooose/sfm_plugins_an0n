@@ -87,23 +87,110 @@ static void __fastcall hkGetWindowSize(uintptr_t device, void* /*edx*/, int* w, 
 }
 // -----------------------------------------------------------------------------
 
-// ------------------ Handle maps with lots of props crashing with multicore on ------------------
-// light and bone data of everything drawn goes in a block of 2.2 MB (twice that for alien swarm, 3x for portal 2)
-// one thread: emptied again after every batch. two: the second thread still needs it, so a whole frame piles up in there
-// ctf_2fort with most of its props in view needs more than that, SFM gets no memory, doesn't check and crashes
-// (engine.dll+0xD2989). so the first time multicore goes on, both blocks (one per frame in flight) get replaced by bigger ones
-// only address space is taken up front, memory as it gets used
-constexpr uintptr_t kRenderData = 0x110528; // materialsystem.dll, the 2 blocks, CMemoryStack, 36 bytes each
+// ------------------ Handle big maps and sessions crashing with multicore on ------------------
+// what the second thread still has to draw is kept in 4 blocks, 2 kinds, one of each per frame in flight:
+// - light and bone data of everything drawn, 2.2 MB (twice that for alien swarm, 3x for portal 2). ctf_2fort with most of
+//   its props in view needs 4.1 MB, SFM gets no memory, doesn't check and crashes (engine.dll+0xD2989)
+// - every vertex SFM builds itself (volumetric slices, overlays, particles, ropes...), 16 MB. a session with lots of that
+//   fills it in ONE frame, CMatQueuedMesh::LockMesh (materialsystem.dll+0x22500) gives null, same story
+//   (engine.dll+0x106CCD in DrawVolumetrics, +0xF0DA4 in the overlays: both dumps had the block full)
+// so they get bigger ones. only address space is taken up front, memory as it gets used
+// the light and bone ones are there from the start and stay, they get swapped once, the first time multicore goes on
+// the vertex ones SFM frees every time it goes back to one thread and makes new ones when the second starts again, an
+// export does that for every picture. in a session that has the 32 bit address space nearly full there's no room for
+// 64 MB in one piece anymore by then, and for SFM not getting a block is fatal (a friend's export, 2026-12-18)
+// so those are made bigger where SFM makes them, and kept instead of freed
+constexpr uintptr_t kRenderData = 0x110528; // materialsystem.dll, the 2 light and bone blocks, CMemoryStack, 36 bytes each
 constexpr uintptr_t kRenderDataLocks = 0x110518; // how many are still using it
+constexpr uint32_t kRenderDataSize = 16 << 20; // most seen on ctf_2fort: 4.1 MB
+constexpr uint32_t kVertexBlock = 0x248; // queued context, CMemoryStack of the frame's vertices (the indices one follows at +0x26C)
 constexpr uintptr_t kStackInit = 0x739C0; // CMemoryStack::Init(size, commit step, first commit, align), thiscall
 constexpr uintptr_t kStackTerm = 0x73AD0; // CMemoryStack::Term(), thiscall
-constexpr uint32_t kRenderDataSize = 16 << 20; // most seen on ctf_2fort: 4.1 MB
+constexpr uintptr_t kVertexInitCall = 0x2231D; // where a queued context makes its vertex block
+constexpr uintptr_t kVertexTermCall = 0x212FE; // and frees it
 
 struct MemoryStack
 {
     uint8_t *next, *committed, *end, *base;
     uint32_t hasMemory, size, align, commitStep, firstCommit;
 };
+
+static MemoryStack g_keptBlocks[2]; // vertex blocks SFM freed, waiting for the next time
+
+static int BlockSlot(const MemoryStack* block)
+{
+    const uintptr_t at = reinterpret_cast<uintptr_t>(block);
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        if (at == MaterialSystem() + kQueuedContexts + 660u * i + kVertexBlock)
+            return i;
+    }
+    return -1;
+}
+
+// what CMemoryStack::Init does, minus the fatal error when there's no room
+static bool ReserveBlock(MemoryStack* block, uint32_t size, uint32_t commitStep, uint32_t align)
+{
+    commitStep = (commitStep + 0xFFF) & ~0xFFFu;
+    size = (size + commitStep - 1) & ~(commitStep - 1);
+    uint8_t* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+    if (!base)
+        return false;
+    *block = {base, base, base + size, base, 0, size, (align + 3) & ~3u, commitStep, 0};
+    return true;
+}
+
+static bool __fastcall hkBlockInit(MemoryStack* block, void*, uint32_t size, uint32_t commitStep, uint32_t firstCommit, uint32_t align)
+{
+    const int slot = BlockSlot(block);
+    if (slot >= 0 && g_keptBlocks[slot].base)
+    {
+        *block = g_keptBlocks[slot];
+        block->next = block->base;
+        g_keptBlocks[slot] = {};
+        return true;
+    }
+    if (slot >= 0 && !firstCommit)
+    {
+        // a 32 bit SFM with a big session doesn't have much address space left, take what there is
+        static bool said[2];
+        for (uint32_t mb : {64u, 32u})
+        {
+            if (!ReserveBlock(block, mb << 20, commitStep, align))
+                continue;
+            if (!said[slot])
+                LOG("multicore viewport: vertex block %d is %u MB\n", slot, mb);
+            said[slot] = true;
+            return true;
+        }
+        LOG("multicore viewport: no room for a bigger vertex block, SFM's own 16 MB\n");
+    }
+    return reinterpret_cast<bool(__thiscall*)(MemoryStack*, uint32_t, uint32_t, uint32_t, uint32_t)>(g_matsys + kStackInit)(
+        block, size, commitStep, firstCommit, align);
+}
+
+static void __fastcall hkBlockTerm(MemoryStack* block)
+{
+    const int slot = BlockSlot(block);
+    if (slot < 0 || !block->base || g_keptBlocks[slot].base || !(Opt::multicoreViewport || Opt::multicoreExport))
+    {
+        reinterpret_cast<void(__thiscall*)(MemoryStack*)>(g_matsys + kStackTerm)(block);
+        return;
+    }
+    g_keptBlocks[slot] = *block;
+    block->base = nullptr; // what Term leaves behind
+}
+
+// both options off: nobody's coming back for them
+static void FreeKeptBlocks()
+{
+    for (MemoryStack& kept : g_keptBlocks)
+    {
+        if (kept.base)
+            reinterpret_cast<void(__thiscall*)(MemoryStack*)>(g_matsys + kStackTerm)(&kept);
+        kept = {};
+    }
+}
 
 static bool GrowRenderData()
 {
@@ -114,12 +201,11 @@ static bool GrowRenderData()
     if (*reinterpret_cast<int*>(MaterialSystem() + kRunningMode) != 0 || *reinterpret_cast<int*>(g_matsys + kRenderDataLocks) != 0)
         return false;
     MemoryStack* blocks = reinterpret_cast<MemoryStack*>(g_matsys + kRenderData);
-    const auto init = reinterpret_cast<bool(__thiscall*)(MemoryStack*, uint32_t, uint32_t, uint32_t, uint32_t)>(g_matsys + kStackInit);
     const auto term = reinterpret_cast<void(__thiscall*)(MemoryStack*)>(g_matsys + kStackTerm);
     MemoryStack bigger[2] = {};
-    if (!init(&bigger[0], kRenderDataSize, 0x8000, 0, 32))
+    if (!ReserveBlock(&bigger[0], kRenderDataSize, 0x8000, 32))
         return false;
-    if (!init(&bigger[1], kRenderDataSize, 0x8000, 0, 32))
+    if (!ReserveBlock(&bigger[1], kRenderDataSize, 0x8000, 32))
     {
         term(&bigger[0]);
         return false;
@@ -130,6 +216,40 @@ static bool GrowRenderData()
         blocks[i] = bigger[i];
     }
     done = true;
+    return true;
+}
+
+static bool CallGoesTo(uintptr_t site, BYTE opcode, uintptr_t target)
+{
+    const BYTE* at = reinterpret_cast<const BYTE*>(site);
+    return at[0] == opcode && site + 5 + *reinterpret_cast<const int32_t*>(at + 1) == target;
+}
+
+static void RedirectCall(uintptr_t site, void* target)
+{
+    DWORD old = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(site + 1), 4, PAGE_EXECUTE_READWRITE, &old))
+        return;
+    *reinterpret_cast<int32_t*>(site + 1) = static_cast<int32_t>(reinterpret_cast<uintptr_t>(target) - (site + 5));
+    VirtualProtect(reinterpret_cast<void*>(site + 1), 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(site), 5);
+}
+
+static bool InstallBlockHooks(uintptr_t matsys)
+{
+    const uintptr_t init = matsys + kStackInit, term = matsys + kStackTerm;
+    if (!CallGoesTo(matsys + kVertexInitCall, 0xE8, init) || !CallGoesTo(matsys + kVertexTermCall, 0xE8, term))
+        return false;
+    RedirectCall(matsys + kVertexInitCall, &hkBlockInit);
+    RedirectCall(matsys + kVertexTermCall, &hkBlockTerm);
+    // SFM still frees them after we're gone
+    atexit([] {
+        if (reinterpret_cast<uintptr_t>(GetModuleHandleW(L"materialsystem.dll")) != g_matsys || !g_matsys)
+            return;
+        RedirectCall(g_matsys + kVertexInitCall, reinterpret_cast<void*>(g_matsys + kStackInit));
+        RedirectCall(g_matsys + kVertexTermCall, reinterpret_cast<void*>(g_matsys + kStackTerm));
+        FreeKeptBlocks();
+    });
     return true;
 }
 // -----------------------------------------------------------------------------
@@ -243,6 +363,11 @@ void InstallMulticoreRender()
     if (!g_setViewHook || !g_windowSizeHook)
     {
         LOG("multicore viewport: window hooks failed, not installed\n");
+        return;
+    }
+    if (!InstallBlockHooks(matsys))
+    {
+        LOG("multicore viewport: materialsystem.dll doesn't match, big maps and sessions would crash, not installed\n");
         return;
     }
     if (!InstallMorphHook())
@@ -428,6 +553,8 @@ void RefreshMulticoreRender()
     Switch(g_samplesDoneHook, Opt::multicoreExport);
     if (Opt::multicoreViewport != g_allowed && (g_allowed || MapLoaded()))
         Allow(Opt::multicoreViewport);
+    if (!Opt::multicoreViewport && !Opt::multicoreExport && g_matsys)
+        FreeKeptBlocks();
 }
 
 // for tests: the mode the last frame really used, -1 = not there

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -22,8 +23,13 @@
 // filled with what the proxies wrote themselves, so ours go in there before they run
 // there's only room for 254 second copies and SFM never checks, a model with lots of override materials has more. so
 // its materials go in one at a time, all at once ran past the end and crashed
+// the eyes of a scaled model are the same story: SFM multiplies their material's $EyeballRadius with the model's scale
+// before the draw and puts back what it read. reading it while the second thread has the scaled one in there = the
+// scaled one becomes the original, and it gets smaller every time until the eyes are gone. rare with one viewport, two
+// of them in a frame do it right away (a heavy with its pelvis at 0.9375, 2026-12-20)
 
 constexpr uintptr_t kUpdateMaterialVars = 0x23E3E0; // ifm.dll, stdcall(overrides, saved), saved = 0: only write them
+constexpr uintptr_t kScaleEyes = 0x2434F0; // ifm.dll, thiscall(scale, saved), saved empty: scale and fill it, else put back
 constexpr uintptr_t kFirstAttribute = 0x12C420; // ifm.dll CDmElement::FirstAttribute
 constexpr uintptr_t kGetCachedMtl = 0x5C1220; // ifm.dll CDmeMaterial::GetCachedMTL
 constexpr uintptr_t kDataModel = 0xE9A51C; // ifm.dll, IDataModel*
@@ -75,7 +81,23 @@ struct ElementList
     int allocated, growSize, count;
 };
 
-static SafetyHookInline g_updateHook, g_accessHook, g_forceHook;
+// CUtlMap<IMaterial*, float>, a new one for every draw so the first count nodes are the used ones
+struct SavedRadii
+{
+    struct Node
+    {
+        uint16_t links[4];
+        void* material;
+        float radius;
+    };
+    uint32_t compare;
+    Node* nodes;
+    int allocated, growSize;
+    uint16_t root, count;
+};
+static_assert(sizeof(SavedRadii::Node) == 16 && offsetof(SavedRadii, count) == 0x12);
+
+static SafetyHookInline g_updateHook, g_accessHook, g_forceHook, g_eyesHook;
 static uintptr_t g_ifm = 0, g_matsys = 0;
 static bool (*g_queueing)() = nullptr;
 static std::unordered_map<void*, std::vector<KnownVar>> g_known; // by material
@@ -236,6 +258,41 @@ static void __stdcall hkUpdateMaterialVars(const ElementList* overrides, const E
     g_written = std::move(vars);
 }
 
+static void __fastcall hkScaleEyes(void* puppet, void* /*edx*/, float scale, SavedRadii* saved)
+{
+    const bool before = saved->count == 0;
+    g_eyesHook.unsafe_thiscall<void>(puppet, scale, saved);
+    for (int i = 0; i < saved->count; ++i)
+    {
+        SavedRadii::Node& node = saved->nodes[i];
+        bool found = false;
+        MaterialVar* var = Call<MaterialVar*>(node.material, 11, "$EyeballRadius", &found, false); // FindVar
+        if (!var || !found || !var->material)
+            continue;
+        KnownVar* k = Find(var);
+        if (!k && before && g_queueing())
+        {
+            // what SFM just wrote is still in the queue, after the wait the real one is in there
+            MulticoreWait();
+            Learn({var});
+            k = Find(var);
+        }
+        if (!k || k->real.type != kFloat)
+            continue;
+        if (!before)
+        {
+            k->current = k->real;
+            continue;
+        }
+        if (g_queueing() && node.radius != k->real.f[0])
+        {
+            node.radius = k->real.f[0]; // SFM puts this back after the draw
+            Call<void>(var, kSetFloat, node.radius * scale);
+        }
+        k->current.f[0] = k->real.f[0] * scale;
+    }
+}
+
 // before and after the proxies of a material run, while recording
 static char __cdecl hkThreadedAccess(char on, MaterialVar** vars, int count)
 {
@@ -273,7 +330,9 @@ bool InstallMulticoreMaterials(bool (*queueing)())
     static const BYTE kAccessStart[] = {0x55, 0x8B, 0xEC, 0x8A, 0x45, 0x08, 0x38, 0x05};
     static const BYTE kForceStart[] = {0x57, 0x8B, 0xF9, 0xFF, 0x15};
     static const BYTE kFirstStart[] = {0x8B, 0x41, 0x30, 0xC3}; // mov eax,[ecx+30h]; ret
-    if (!ifm || !matsys || memcmp(reinterpret_cast<void*>(ifm + kUpdateMaterialVars), kUpdateStart, sizeof(kUpdateStart)) != 0 ||
+    static const BYTE kEyesStart[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x34, 0xA1}; // the address after it gets relocated
+    if (!ifm || !matsys || memcmp(reinterpret_cast<void*>(ifm + kScaleEyes), kEyesStart, sizeof(kEyesStart)) != 0 ||
+        memcmp(reinterpret_cast<void*>(ifm + kUpdateMaterialVars), kUpdateStart, sizeof(kUpdateStart)) != 0 ||
         memcmp(reinterpret_cast<void*>(ifm + kFirstAttribute), kFirstStart, sizeof(kFirstStart)) != 0 ||
         memcmp(reinterpret_cast<void*>(matsys + kThreadedAccess), kAccessStart, sizeof(kAccessStart)) != 0 ||
         memcmp(reinterpret_cast<void*>(matsys + kForceSingle), kForceStart, sizeof(kForceStart)) != 0)
@@ -283,20 +342,23 @@ bool InstallMulticoreMaterials(bool (*queueing)())
     g_queueing = queueing;
     const auto off = safetyhook::InlineHook::StartDisabled;
     g_updateHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm + kUpdateMaterialVars), reinterpret_cast<void*>(&hkUpdateMaterialVars), off);
+    g_eyesHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm + kScaleEyes), reinterpret_cast<void*>(&hkScaleEyes), off);
     g_accessHook = safetyhook::create_inline(reinterpret_cast<void*>(matsys + kThreadedAccess), reinterpret_cast<void*>(&hkThreadedAccess), off);
     g_forceHook = safetyhook::create_inline(reinterpret_cast<void*>(matsys + kForceSingle), reinterpret_cast<void*>(&hkForceSingle), off);
     atexit([] {
         ForgetIfTargetUnloaded(g_updateHook);
+        ForgetIfTargetUnloaded(g_eyesHook);
         ForgetIfTargetUnloaded(g_accessHook);
         ForgetIfTargetUnloaded(g_forceHook);
     });
-    return g_updateHook && g_accessHook && g_forceHook;
+    return g_updateHook && g_eyesHook && g_accessHook && g_forceHook;
 }
 
 void RefreshMulticoreMaterials(bool on)
 {
     g_known.clear();
     Switch(g_updateHook, on);
+    Switch(g_eyesHook, on);
     Switch(g_accessHook, on);
     Switch(g_forceHook, on);
 }

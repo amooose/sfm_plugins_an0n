@@ -22,6 +22,7 @@
     <ClCompile Include="repaintFixes.cpp" />
     <ClCompile Include="playheadRepaint.cpp" />
     <ClCompile Include="cameraMouseFix.cpp" />
+    <ClCompile Include="pickerScan.cpp" />
     <ClCompile Include="aoHalfRes.cpp" />
     <ClCompile Include="volumetricSinglePass.cpp" />
     <ClCompile Include="volumetricCutFix.cpp" />
@@ -55,6 +56,7 @@
     <ClInclude Include="repaintFixes.h" />
     <ClInclude Include="playheadRepaint.h" />
     <ClInclude Include="cameraMouseFix.h" />
+    <ClInclude Include="pickerScan.h" />
     <ClInclude Include="aoHalfRes.h" />
     <ClInclude Include="volumetricSinglePass.h" />
     <ClInclude Include="volumetricCutFix.h" />
