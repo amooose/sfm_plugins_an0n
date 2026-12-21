@@ -168,8 +168,7 @@ static void List(const std::string& rel, Folder& folder)
                 child.inPaths.push_back(i);
             }
             // a folder or file that's in several search paths is listed once, the first one, like the filesystem does
-            // (check mode, 2026-12-21: copies listed gave 46536 models where SFM has 34784). folders listed again also
-            // make SFM walk them again with everything in it, per level, until its folder tree overflows (CUtlNTree overflow)
+            // folders listed again also make SFM walk them again with everything in it, per level, until its folder tree overflows (CUtlNTree overflow)
             if (e.dir ? !folder.folders.emplace(Lower(e.name), true).second : !folder.firstFile.emplace(Lower(e.name), i).second)
                 continue;
             folder.entries.push_back(std::move(e));
@@ -336,7 +335,9 @@ static bool __fastcall hkContinueScan(void* cache, void*, int list, float second
     if (const char* log = getenv("OPTIFILM_PICKER_CHECK"))
         g_check = fopen(log, "a");
     g_cur = &it->second;
-    const bool done = g_scanHook.unsafe_thiscall<bool>(cache, list, seconds); // SFM's own slice length, the window keeps drawing
+    // SFM's own slice length, the window keeps drawing. except the first one: SFM asks for 250 ms there (25 ms after), and
+    // the window is only drawn after that tick, empty (white) until then.
+    const bool done = g_scanHook.unsafe_thiscall<bool>(cache, list, (std::min)(seconds, 0.025f));
     g_cur = nullptr;
     it->second.busy += GetTickCount() - start;
     if (g_check)
