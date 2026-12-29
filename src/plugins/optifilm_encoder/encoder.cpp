@@ -174,7 +174,8 @@ static DWORD WINAPI VideoThread(LPVOID)
         }
         else
         {
-            ok = ok && !f.nv12.empty() && (Video::IsOpen() || Video::Open(r.path, r.width, r.height, r.fpsNum, r.fpsDen)) &&
+            ok = ok && !f.nv12.empty() &&
+                 (Video::IsOpen() || Video::Open(r.path, r.width, r.height, r.fpsNum, r.fpsDen, EncoderProtocol::VideoQuality(r.flags))) &&
                  Video::WriteFrame(f.nv12.data());
             failed = !ok;
             AcquireSRWLockExclusive(&g_lock);

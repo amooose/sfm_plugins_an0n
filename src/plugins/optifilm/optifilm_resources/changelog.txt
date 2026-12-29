@@ -46,7 +46,7 @@ fontsize=14
 
 **Export**
 	**Faster volumetric lights**: A checkbox in the Export Movie window (More Options > Render Settings) which is off by default. A lot faster with volumetric lights, but not exactly the same picture (very very similar, noise is different). Click the info icon next to it for details.
-	**MP4 (H.265)**: Export: Movie, Format: MP4 (H.265). The picture and the sound go straight into one .mp4, encoded on the graphics card.
+	**MP4 (H.265)**: Export: Movie, Format: MP4 (H.265). The picture and the sound go straight into one .mp4, encoded on the graphics card. Use the Quality slider or type a percentage. The default is 85%.
 	**Faster export**: PNG and MP4 exports no longer wait for the graphics card on every frame, and SFM's windows stand still while it runs. Check Show preview in the progress window to see the frames. Up to ~5x faster in light scenes.
 	**Faster PNG / JPG export**: Frames are compressed on background threads instead of SFM's main thread. PNG compression was ~97% of a 4K export's time.
 	**64-bit PNG encoder**: With optifilm_resources/optifilm_encoder.exe, PNG frames are compressed by a separate program on every CPU core, outside SFM's memory limit.
@@ -60,7 +60,7 @@ fontsize=14
 	**Free memory after model viewer closure**
 	**Prevent model loader menu crashes**: Shows a warning instead of crashing.
 	**Skip the resolution message**
-	**F6 turns all options off / on** (off by default): For comparing fps, doesn't change your saved settings.
+	**F6 turns live options off / on** (off by default): The second press enables experimental multicore rendering and faster volumetric lights in the viewport and exports. Avg FPS stays as configured and starts a fresh average after each switch. Your output format and saved settings stay the same.
 
 Removed: the engine message pump tweak, it only delayed input and could crash while resizing panels.
 

@@ -163,9 +163,12 @@ def _of_main():
         ('stopMDLCrash', 'Prevent model loader menu crashes',
          "Shows a warning instead of crashing when a model's animation evaluation faults."),
         ('skipResMsg', 'Skip the resolution message', 'Skips the resolution warning when SFM is set to a higher resolution than your display. Applies on restart.'),
-        ('f6AllToggle', 'F6 turns all options off / on',
-         "Press F6 in SFM to turn every Optifilm option off, press again to turn them all on. Handy for comparing fps. "
-         "Doesn't change your saved settings, changing any setting or restarting puts them back."),
+        ('f6AllToggle', 'F6 turns live options off / on',
+         "Press F6 to turn live options off, then again to enable them, including experimental multicore rendering "
+         "and faster volumetric lights for both the viewport and exports. All on uses temporal AO. "
+         "F6 leaves the Avg FPS counter on or off as configured and starts a fresh average after each switch. "
+         "It keeps your output format and saved settings. Use it outside export setup and rendering. "
+         "Changing a setting or restarting restores your saved options."),
         ('avgFpsCounter', 'Avg FPS counter',
          "The Avg FPS (for playback only) label in the status bar."),
         ('#', 'Debug', ''),
@@ -337,7 +340,7 @@ def _of_main():
                 lay.addWidget(note)
             known = [o[0] for o in OPTIONS]
             # never shown: cfg only keys, and the ones the Export Movie window has checkboxes for
-            hidden = ('flushAfterGpuSync', 'volumetricFastExport', 'videoExport', 'exportPreview')
+            hidden = ('flushAfterGpuSync', 'volumetricFastExport', 'videoExport', 'videoQuality', 'exportPreview')
             unknown = [(k, k, '') for k in sorted(vals) if k not in known and k not in hidden and not k.endswith('_deprecated')]
             rows = list(OPTIONS) + ([('#', 'Other', '')] + unknown if unknown else [])
             self.edits = {}
@@ -612,26 +615,30 @@ def _of_main():
     bar.addMenu(menu)  # after Help, the last menu
 
 )PY" R"PY(
-    # Export Movie window: a note under Duration saying the encoder is used, missing or out of date (PNG image
-    # sequences only, that's all the encoder does, and only with it switched on in Settings). click = what it means. looked at twice a second, the timer does
-    # nothing unless that window is the active one. any error = the note is skipped, the export window is never broken
+    # Encoder status under Duration for Movie and PNG image sequences. Movie can open on AVI,
+    # so distinguish installation from actual use. Only check while the dialog is active.
     def add_encoder_note():
         import ctypes
         from PySide import QtCore
         state_fn = ctypes.CDLL(DLL).Optifilm_EncoderState
         state_fn.restype = ctypes.c_int
         where = os.path.join(os.path.dirname(DLL), 'optifilm_resources', 'optifilm_encoder.exe')
-        slower = ("PNG image sequences still export, but the frames are compressed inside SFM instead: "
+        slower = ("MP4 (H.265) requires the Optifilm encoder. AVI is unaffected.\n\n"
+                  "PNG image sequences still export, but the frames are compressed inside SFM instead: "
                   "slower, and the frames waiting to be written use SFM's own (32-bit) memory.")
         # state -> (text, what the click says, icon, text color)
         TEXT = {
+            'movie': ('Optifilm Encoder installed',
+                      'Choose MP4 (H.265) from the Format list to use the Optifilm encoder on supported systems.'
+                      '\n\nAVI uses SFM\'s own exporter.',
+                      QtGui.QStyle.SP_DialogYesButton, '#8fce8f'),
             3: ('Optifilm Encoder enabled',
                 'PNG frames get compressed by optifilm_encoder.exe instead of SFM. It\'s a separate 64-bit program '
                 'that uses all your CPU cores, so exports are faster and waiting frames don\'t eat SFM\'s memory.\n\n'
                 'It runs in the background (hidden) when the export starts, and closes when it\'s done or cancelled.',
                 QtGui.QStyle.SP_DialogYesButton, '#8fce8f'),
             1: ('optifilm_encoder.exe missing!',
-                'Optifilm\'s 64-bit PNG encoder was not found. Install here:\n\n%s\n\n%s\n\n'
+                'Optifilm\'s 64-bit encoder was not found. Install here:\n\n%s\n\n%s\n\n'
                 'Put optifilm_encoder.exe in that folder, the next export uses it '
                 '(no restart needed).' % (where, slower),
                 QtGui.QStyle.SP_MessageBoxInformation, '#e6c06a'),
@@ -656,9 +663,8 @@ def _of_main():
         def clicked():
             dlg = QtGui.QApplication.activeModalWidget() or QtGui.QApplication.activeWindow()
             note = dlg.findChild(QtGui.QToolButton, 'optifilmEncoderNote') if isinstance(dlg, QtGui.QWidget) else None
-            state = int(note.property('encoderState') or 0) if note is not None else 0
-            if state in TEXT:
-                QtGui.QMessageBox.information(dlg, 'Optifilm', TEXT[state][1])
+            if note is not None:
+                QtGui.QMessageBox.information(dlg, 'Optifilm', note.property('encoderDetails'))
 
         def tick():
             try:
@@ -682,12 +688,15 @@ def _of_main():
                     note.clicked.connect(clicked)
                     note.hide()
                 texts = [c.currentText() for c in dlg.findChildren(QtGui.QComboBox) if c.isVisible()]
-                show = state in TEXT and ('PNG' in texts and 'Image Sequence' in texts or 'MP4 (H.265)' in texts)
-                if show and (note.property('encoderState') != state or note.text() != TEXT[state][0]):
-                    note.setProperty('encoderState', state)
-                    note.setText(TEXT[state][0])
-                    note.setIcon(note.style().standardIcon(TEXT[state][2]))
-                    note.setStyleSheet('QToolButton { color: %s; border: none; padding: 0; }' % TEXT[state][3])
+                movie = 'Movie' in texts
+                show = state in TEXT and (movie or ('Image Sequence' in texts and 'PNG' in texts))
+                if show:
+                    label, details, icon, color = TEXT['movie' if movie and state == 3 else state]
+                    if note.text() != label:
+                        note.setProperty('encoderDetails', details)
+                        note.setText(label)
+                        note.setIcon(note.style().standardIcon(icon))
+                        note.setStyleSheet('QToolButton { color: %s; border: none; padding: 0; }' % color)
                 show = show and place(dlg, note)  # no Duration row = not the window we know, stays hidden
                 if note.isVisible() != show:
                     note.setVisible(show)
@@ -782,6 +791,7 @@ def _of_main():
         timer.start(500)
         return (timer, tick, toggled, why)
 
+)PY" R"PY(
     # Export Movie window: an MP4 entry in the Format list of Export: Movie. it carries PNG's number, so SFM renders the
     # frames like a PNG image sequence (+ a wav when Audio is checked), videoExport makes the encoder turn them into the video
     def add_video_format():
@@ -791,6 +801,7 @@ def _of_main():
         optifilm.Optifilm_GetOption.restype = ctypes.c_int
         optifilm.Optifilm_VideoState.restype = ctypes.c_int
         KEY, MP4, PNG = 'videoExport', 'MP4 (H.265)', 5
+        QUALITY = 'videoQuality'
         TIP = ("H265 .mp4, a bit faster than image sequence PNG files.")
         now = {}
 
@@ -799,6 +810,70 @@ def _of_main():
                 if any(c.findText(t) >= 0 for t in texts):
                     return c
             return None
+
+        def is_mp4():
+            return now['kind'].currentText() == 'Movie' and now['format'].currentText() == MP4
+
+        def add_quality(dlg):
+            # Use our own row over the QuickTime hint. Don't walk SFM's QLayoutItems.
+            fmt = now['format']
+            hint = next((w for w in dlg.findChildren(QtGui.QLabel) if 'quicktime' in w.text().lower()), None)
+            audio = next((w for w in dlg.findChildren(QtGui.QCheckBox) if w.text().replace('&', '').strip() == 'Audio'), None)
+            panel = QtGui.QWidget(dlg)
+            panel.setObjectName('optifilmVideoQuality')
+            panel.hide()
+            row = QtGui.QHBoxLayout(panel)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(6)
+            label = QtGui.QLabel('Quality', panel)
+            slider = QtGui.QSlider(QtCore.Qt.Horizontal, panel)
+            slider.setMinimumHeight(18)
+            spin = QtGui.QSpinBox(panel)
+            label.setBuddy(spin)
+            spin.setSuffix('%')
+            slider.setRange(0, 100)
+            spin.setRange(0, 100)
+            slider.valueChanged.connect(spin.setValue)
+            spin.valueChanged[int].connect(slider.setValue)
+            spin.setValue(now['oldQuality'])
+            row.addWidget(label)
+            row.addWidget(slider, 1)
+            row.addWidget(spin)
+            panel.setToolTip('Higher quality usually makes larger MP4 files. Default 85%. Even 100% uses compression.')
+
+            def place(*args):
+                if not now or now.get('dlg') is not dlg:
+                    return
+                if not is_mp4():
+                    panel.hide()
+                    if hint is not None and now.pop('restoreHint', False):
+                        hint.show()
+                    return
+                pos = fmt.mapTo(dlg, QtCore.QPoint(0, 0))
+                x = pos.x() + fmt.width() + 12
+                if audio is not None:
+                    x = max(x, audio.mapTo(dlg, QtCore.QPoint(0, 0)).x() + audio.sizeHint().width() + 12)
+                else:
+                    x += 62
+                width = min(278, dlg.width() - x - 12)
+                if width < panel.minimumSizeHint().width():
+                    panel.hide()
+                    return  # the dialog hasn't been laid out yet
+                if hint is not None and not hint.isHidden():
+                    now['restoreHint'] = True
+                    hint.hide()
+                height = max(fmt.height(), panel.sizeHint().height())
+                panel.setGeometry(x, pos.y() + (fmt.height() - height) // 2, width, height)
+                panel.show()
+                panel.raise_()
+
+            # The constructor runs before the first layout. Follow More Options and resizes too.
+            timer = QtCore.QTimer(dlg)
+            timer.timeout.connect(place)
+            fmt.currentIndexChanged[int].connect(place)
+            now.update(quality=spin, qualityTimer=timer, qualityPlace=place)
+            timer.start(200)
+            place()
 
         # right after SFM filled the format list: Movie has AVI in it, ours goes under it
         def refilled():
@@ -809,19 +884,33 @@ def _of_main():
 
         # SFM is about to store what's picked, also the first thing the Export button does
         def picked():
-            on = 1 if now['kind'].currentText() == 'Movie' and now['format'].currentText() == MP4 else 0
+            on = int(is_mp4())
+            if on and 'quality' in now:
+                optifilm.Optifilm_SetOption(QUALITY, now['quality'].value())
             if optifilm.Optifilm_GetOption(KEY) != on:
                 optifilm.Optifilm_SetOption(KEY, on)
 
         def closed(result):
+            if not now:
+                return
+            if 'qualityTimer' in now:
+                now['qualityTimer'].stop()
             on = optifilm.Optifilm_GetOption(KEY)
+            changes = {}
+            if not result or not on:
+                optifilm.Optifilm_SetOption(QUALITY, now['oldQuality'])
+            elif optifilm.Optifilm_GetOption(QUALITY) != now['oldQuality']:
+                changes[QUALITY] = str(optifilm.Optifilm_GetOption(QUALITY))
             if not result:
                 optifilm.Optifilm_SetOption(KEY, now['was'])
             elif on != now['was']:
+                changes[KEY] = str(on)
+            now.clear()
+            if changes:
                 try:
-                    write_cfg({KEY: str(on)})
+                    write_cfg(changes)
                 except IOError as e:
-                    print('Optifilm: could not save %s (%s)' % (KEY, e))
+                    print('Optifilm: could not save movie settings (%s)' % e)
 
         # the window was just made, it isn't shown yet
         def opened():
@@ -834,13 +923,18 @@ def _of_main():
                     break
                 time.sleep(0.05)
             # dlg is kept too, without it PySide drops the dropdowns
-            now.update(dlg=dlg, kind=find(dlg, 'Image Sequence'), format=find(dlg, 'AVI', 'PNG'), was=optifilm.Optifilm_GetOption(KEY))
+            now.update(dlg=dlg, kind=find(dlg, 'Image Sequence'), format=find(dlg, 'AVI', 'PNG'),
+                       was=optifilm.Optifilm_GetOption(KEY), oldQuality=optifilm.Optifilm_GetOption(QUALITY))
             QtCore.QObject.connect(dlg, QtCore.SIGNAL('finished(int)'), closed) # PySide only sees a QWidget
             refilled()
             # the last export was an .mp4: SFM remembered PNG and shows it as an image sequence
             if now['was'] == 1 and now['kind'].currentText() == 'Image Sequence' and now['format'].currentText() == 'PNG' and optifilm.Optifilm_VideoState() == 3:
                 now['kind'].setCurrentIndex(now['kind'].findText('Movie'))
                 now['format'].setCurrentIndex(now['format'].findText(MP4))
+            try:
+                add_quality(dlg)
+            except Exception as e:
+                print('Optifilm: quality selector skipped (%s)' % e)
             picked()
 
         # exportWindow.cpp calls this
@@ -857,6 +951,7 @@ def _of_main():
         optifilm.Optifilm_VideoState() # starts the check, so it's done long before the window opens
         return event
 
+)PY" R"PY(
     # export progress window, called from its constructor: small without the picture, a checkbox brings it back
     def progress_window():
         import ctypes

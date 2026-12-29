@@ -112,6 +112,7 @@ static std::atomic<bool> g_videoOn{false}; // this export's frames go to a video
 static bool g_videoTried = false; // decided once per export, at its first frame
 static wchar_t g_videoPath[EncoderProtocol::kMaxPath], g_videoWav[EncoderProtocol::kMaxPath];
 static uint32_t g_videoNum = 0, g_videoDen = 0;
+static uint32_t g_videoQuality = EncoderProtocol::kDefaultVideoQuality;
 static FILETIME g_videoStart = {}; // an older wav with the same name isn't this export's sound
 static std::atomic<bool> g_videoIncomplete{false}, g_videoDead{false};
 
@@ -612,7 +613,8 @@ static bool StartVideo(const wchar_t* png)
     for (int i = 2; GetFileAttributesW(g_videoPath) != INVALID_FILE_ATTRIBUTES && i < 1000; ++i)
         swprintf_s(g_videoPath, L"%s (%d).mp4", name, i);
     GetSystemTimeAsFileTime(&g_videoStart);
-    LOG("image export: making a H.265 .mp4 at %u/%u fps\n", g_videoNum, g_videoDen);
+    g_videoQuality = Opt::videoQuality;
+    LOG("image export: making a H.265 .mp4 at %u/%u fps, quality %u%%\n", g_videoNum, g_videoDen, g_videoQuality);
     return true;
 }
 
@@ -727,7 +729,7 @@ static bool SendToEncoder(const unsigned char* src, int stride, int w, int h, in
     req.flags = g_fastPng ? EncoderProtocol::kFlagFast : 0;
     if (g_videoOn)
     {
-        req.flags = EncoderProtocol::kFlagVideo;
+        req.flags = EncoderProtocol::VideoFlags(g_videoQuality);
         req.fpsNum = g_videoNum;
         req.fpsDen = g_videoDen;
         wcscpy_s(req.path, g_videoPath);
@@ -933,6 +935,11 @@ bool InstallImageExport()
     if (g_saveHook)
         InstallFrameReadback(&ReadbackReady, &SendReadback, &ReleaseName);
     return bool(g_saveHook);
+}
+
+bool ExportInProgress()
+{
+    return g_finishing || SfmExporting();
 }
 
 // EndLayoff stays installed even for synchronous saves. Only it can reliably thaw windows

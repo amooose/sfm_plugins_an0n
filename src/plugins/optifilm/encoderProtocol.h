@@ -17,6 +17,19 @@ constexpr uint32_t kFlagFast = 1; // fpng's fastest mode, else FPNG_ENCODE_SLOWE
 constexpr uint32_t kFlagVideo = 2; // path = the .mp4
 constexpr uint32_t kFlagVideoEnd = 4; // no section, path = the .wav that goes in, empty = no sound
 
+// Bits 8..14 carry quality + 1. Older plugins send zero, which keeps their 85% default.
+// Keep Request the same size so a new encoder also works with those plugins.
+constexpr uint32_t kDefaultVideoQuality = 85;
+constexpr uint32_t VideoFlags(uint32_t quality)
+{
+    return kFlagVideo | ((quality <= 100 ? quality + 1 : 0) << 8);
+}
+constexpr uint32_t VideoQuality(uint32_t flags)
+{
+    const uint32_t value = (flags >> 8) & 0x7f;
+    return value && value <= 101 ? value - 1 : kDefaultVideoQuality;
+}
+
 struct Request
 {
     uint32_t magic;

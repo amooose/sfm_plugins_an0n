@@ -424,36 +424,46 @@ static void ReadOptions(Config& cfg)
     Opt::volumetricFast = cfg.GetBool("volumetricFast", false);
     Opt::volumetricFastExport = cfg.GetBool("volumetricFastExport", false);
     Opt::videoExport = cfg.GetBool("videoExport", false);
+    Opt::videoQuality = (std::clamp)(cfg.GetInt("videoQuality", EncoderProtocol::kDefaultVideoQuality), 0, 100);
     Opt::fastExport = cfg.GetBool("fastExport", true);
     Opt::exportPreview = cfg.GetBool("exportPreview", false);
 }
 
+// One list for the live settings API and F6. Numeric tuning and boot-only patches stay as configured.
+struct LiveBool
+{
+    const char* name;
+    bool* flag;
+};
+
+static constexpr LiveBool kLiveBools[] = {
+    {"memclear", &Opt::memclear}, {"smartKeyDrag", &Opt::smartKeyDrag}, {"reduceFKLag", &Opt::reduceFKLag},
+    {"timelineFPSBoost", &Opt::timelineFPSBoost}, {"stopMDLCrash", &Opt::stopMDLCrash},
+    {"batchMotionPath", &Opt::batchMotionPath},
+    {"deferScreenFlush", &Opt::deferScreenFlush}, {"pathPulseLimit", &Opt::pathPulseLimit},
+    {"editorRepaintFix", &Opt::editorRepaintFix}, {"viewportPaintDedupe", &Opt::viewportPaintDedupe},
+    {"cameraMouseFix", &Opt::cameraMouseFix},
+    {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
+    {"attrNameCache", &Opt::attrNameCache}, {"fastExprParse", &Opt::fastExprParse},
+    {"timerResolution1ms", &Opt::timerResolution1ms}, {"uiPlaybackCap", &Opt::uiPlaybackCap},
+    {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
+    {"cacheDisplayQueries", &Opt::cacheDisplayQueries}, {"skipHiddenPresent", &Opt::skipHiddenPresent},
+    {"unfocusedFullSpeed", &Opt::unfocusedFullSpeed}, {"elementViewerCap", &Opt::elementViewerCap},
+    {"controlSliderCap", &Opt::controlSliderCap}, {"lockColumnRepaintFix", &Opt::lockColumnRepaintFix},
+    {"cameraFovSync", &Opt::cameraFovSync}, {"fastModelPicker", &Opt::fastModelPicker}, {"f6AllToggle", &Opt::f6AllToggle},
+    {"asyncImageExport", &Opt::asyncImageExport}, {"fastPngCompression", &Opt::fastPngCompression},
+    {"externalPngEncoder", &Opt::externalPngEncoder}, {"warnOverlay", &Opt::warnOverlay},
+    {"avgFpsCounter", &Opt::avgFpsCounter}, {"volumetricSinglePass", &Opt::volumetricSinglePass},
+    {"playheadRepaintTrim", &Opt::playheadRepaintTrim}, {"volumetricCutFix", &Opt::volumetricCutFix},
+    {"fastMotionCurves", &Opt::fastMotionCurves},
+    {"multicoreViewport", &Opt::multicoreViewport}, {"multicoreExport", &Opt::multicoreExport},
+    {"volumetricFast", &Opt::volumetricFast}, {"volumetricFastExport", &Opt::volumetricFastExport},
+    {"videoExport", &Opt::videoExport}, {"fastExport", &Opt::fastExport}, {"exportPreview", &Opt::exportPreview}
+};
+
 static bool* FindBool(const char* name)
 {
-    struct { const char* name; bool* flag; } bools[] = {
-        {"memclear", &Opt::memclear}, {"smartKeyDrag", &Opt::smartKeyDrag}, {"reduceFKLag", &Opt::reduceFKLag},
-        {"timelineFPSBoost", &Opt::timelineFPSBoost}, {"stopMDLCrash", &Opt::stopMDLCrash},
-        {"batchMotionPath", &Opt::batchMotionPath},
-        {"deferScreenFlush", &Opt::deferScreenFlush}, {"pathPulseLimit", &Opt::pathPulseLimit},
-        {"editorRepaintFix", &Opt::editorRepaintFix}, {"viewportPaintDedupe", &Opt::viewportPaintDedupe},
-        {"cameraMouseFix", &Opt::cameraMouseFix},
-        {"aoHalfRes", &Opt::aoHalfRes}, {"aoHalfResRaw", &Opt::aoHalfResRaw},
-        {"attrNameCache", &Opt::attrNameCache}, {"fastExprParse", &Opt::fastExprParse},
-        {"timerResolution1ms", &Opt::timerResolution1ms}, {"uiPlaybackCap", &Opt::uiPlaybackCap},
-        {"sfmPriority", &Opt::sfmPriority}, {"keepWindowDC", &Opt::keepWindowDC},
-        {"cacheDisplayQueries", &Opt::cacheDisplayQueries}, {"skipHiddenPresent", &Opt::skipHiddenPresent},
-        {"unfocusedFullSpeed", &Opt::unfocusedFullSpeed}, {"elementViewerCap", &Opt::elementViewerCap},
-        {"controlSliderCap", &Opt::controlSliderCap}, {"lockColumnRepaintFix", &Opt::lockColumnRepaintFix},
-        {"cameraFovSync", &Opt::cameraFovSync}, {"fastModelPicker", &Opt::fastModelPicker}, {"f6AllToggle", &Opt::f6AllToggle},
-        {"asyncImageExport", &Opt::asyncImageExport}, {"fastPngCompression", &Opt::fastPngCompression},
-        {"externalPngEncoder", &Opt::externalPngEncoder}, {"warnOverlay", &Opt::warnOverlay},
-        {"avgFpsCounter", &Opt::avgFpsCounter}, {"volumetricSinglePass", &Opt::volumetricSinglePass},
-        {"playheadRepaintTrim", &Opt::playheadRepaintTrim}, {"volumetricCutFix", &Opt::volumetricCutFix},
-        {"fastMotionCurves", &Opt::fastMotionCurves},
-        {"multicoreViewport", &Opt::multicoreViewport}, {"multicoreExport", &Opt::multicoreExport},
-        {"volumetricFast", &Opt::volumetricFast}, {"volumetricFastExport", &Opt::volumetricFastExport},
-        {"videoExport", &Opt::videoExport}, {"fastExport", &Opt::fastExport}, {"exportPreview", &Opt::exportPreview}};
-    for (auto& b : bools)
+    for (const auto& b : kLiveBools)
         if (name && strcmp(name, b.name) == 0)
             return b.flag;
     return nullptr;
@@ -464,6 +474,8 @@ extern "C" __declspec(dllexport) int Optifilm_GetOption(const char* name)
 {
     if (const bool* flag = FindBool(name))
         return *flag ? 1 : 0;
+    if (name && strcmp(name, "videoQuality") == 0)
+        return Opt::videoQuality;
     if (name && strcmp(name, "smartKeyDrag_minMs") == 0)
         return Opt::smartKeyDrag_minMs;
     if (name && strcmp(name, "pathPulseHz") == 0)
@@ -643,12 +655,17 @@ static void RefreshHooks()
     RefreshF6Key();
 }
 
-// one on/off option, right away and not saved (the Export Movie window's checkbox, test scripts)
-extern "C" __declspec(dllexport) void Optifilm_SetOption(const char* name, int on)
+// Export Movie controls and test scripts. The caller handles persistence.
+extern "C" __declspec(dllexport) void Optifilm_SetOption(const char* name, int value)
 {
+    if (name && strcmp(name, "videoQuality") == 0)
+    {
+        Opt::videoQuality = (std::clamp)(value, 0, 100);
+        return;
+    }
     if (bool* flag = FindBool(name))
     {
-        *flag = on != 0;
+        *flag = value != 0;
         RefreshHooks();
     }
 }
@@ -682,24 +699,22 @@ extern "C" __declspec(dllexport) void Optifilm_ApplyConfig()
 // doesnt touch the cfg, any Settings change or a restart puts the real values back
 static void SetAllOptions(bool on)
 {
-    for (bool* f : {&Opt::memclear, &Opt::smartKeyDrag, &Opt::reduceFKLag, &Opt::timelineFPSBoost, &Opt::stopMDLCrash,
-                    &Opt::batchMotionPath, &Opt::deferScreenFlush, &Opt::pathPulseLimit,
-                    &Opt::editorRepaintFix, &Opt::viewportPaintDedupe, &Opt::cameraMouseFix, &Opt::aoHalfRes,
-                    &Opt::attrNameCache, &Opt::fastExprParse, &Opt::timerResolution1ms,
-                    &Opt::uiPlaybackCap, &Opt::sfmPriority, &Opt::keepWindowDC,
-                    &Opt::cacheDisplayQueries, &Opt::skipHiddenPresent, &Opt::unfocusedFullSpeed,
-                    &Opt::elementViewerCap, &Opt::controlSliderCap, &Opt::cameraFovSync, &Opt::fastModelPicker, &Opt::asyncImageExport,
-                    &Opt::fastExport,
-                    &Opt::playheadRepaintTrim, &Opt::volumetricCutFix, &Opt::lockColumnRepaintFix,
-                    &Opt::volumetricSinglePass, &Opt::fastMotionCurves})
-        *f = on;
-    Opt::aoHalfResRaw = false; // only one AO mode at a time, all on = the temporal one
+    MulticoreTakeOver(); // finish queued draws before changing flags the render thread reads
+    for (const auto& option : kLiveBools)
+    {
+        // keep the hotkey, FPS counter and chosen output format independent of the comparison.
+        if (option.flag == &Opt::f6AllToggle || option.flag == &Opt::avgFpsCounter || option.flag == &Opt::videoExport)
+            continue;
+        // raw and temporal AO are mutually exclusive. All on uses temporal.
+        *option.flag = on && option.flag != &Opt::aoHalfResRaw;
+    }
     ApplyTimelineBoost();
     ApplyTimerResolution();
     ApplyPriority();
     ApplyUnfocusedFullSpeed();
     RefreshHooks();
-    LOG("F6: all options %s\n", on ? "ON" : "OFF");
+    ResetPlaybackFpsAverage();
+    LOG("F6: live options %s\n", on ? "ON" : "OFF");
 }
 
 constexpr UINT kF6Toggle = WM_APP + 6;
@@ -712,6 +727,13 @@ static LRESULT CALLBACK F6WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     {
         if (Opt::f6AllToggle)
         {
+            wchar_t title[64] = {};
+            GetWindowTextW(GetActiveWindow(), title, _countof(title));
+            if (ExportInProgress() || wcsncmp(title, L"Export Movie", 12) == 0)
+            {
+                LOG("F6: ignored during export setup or rendering\n");
+                return 0;
+            }
             g_f6AllOn = !g_f6AllOn;
             SetAllOptions(g_f6AllOn);
         }

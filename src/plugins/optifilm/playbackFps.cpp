@@ -8,8 +8,8 @@
 
 // ------------------ Handle the playback Avg FPS counter ------------------
 // SFM's own fps number is frame time based and jumps all over the place
-// so we count the frames SFM actually renders (RenderInteractiveFrame) while playback is on, average since play started
-// pausing resets it, the Optifilm menu script puts the label in front of "[ Mem:" and reads Optifilm_GetAvgFps
+// Count rendered playback frames since playback started or F6 switched modes.
+// Pausing resets the average. The menu script reads Optifilm_GetAvgFps for the status bar.
 
 extern uintptr_t ifm_base;
 
@@ -26,7 +26,12 @@ static TrampolineHook g_hook;
 
 static LARGE_INTEGER g_freq = {};
 static double g_first = 0.0, g_last = 0.0;
-static uint32_t g_frames = 0; // frames rendered since play started
+static uint32_t g_frames = 0;
+
+void ResetPlaybackFpsAverage()
+{
+    g_frames = 0; // the next rendered frame sets g_first
+}
 
 static double Now()
 {

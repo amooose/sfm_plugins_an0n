@@ -7,6 +7,8 @@
 #include <strmif.h>
 #include <wrl/client.h>
 #include <cstring>
+#include <cmath>
+#include "encoderProtocol.h"
 #include <string>
 #include <vector>
 #include "videoWriter.h"
@@ -25,7 +27,6 @@
 
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT32 kQuality = 85; // 0-100, constant quality
 constexpr UINT32 kAudioBytesPerSecond = 24000; // aac 192 kbit, the most windows' encoder does
 
 static ComPtr<IMFSinkWriter> g_writer;
@@ -127,22 +128,25 @@ static HRESULT MakeWriter(const wchar_t* path, IMFSinkWriter** out)
     return MFCreateSinkWriterFromURL(path, nullptr, a.Get(), out);
 }
 
-static HRESULT OpenWriter(const wchar_t* path)
+static HRESULT OpenWriter(const wchar_t* path, uint32_t quality)
 {
     ComPtr<IMFMediaType> coded, raw;
     ComPtr<IMFAttributes> params;
     HRESULT hr = MakeWriter(path, &g_writer);
     if (FAILED(hr) || FAILED(hr = VideoType(&coded, MFVideoFormat_HEVC)) || FAILED(hr = VideoType(&raw, MFVideoFormat_NV12)))
         return hr;
-    // only counts where constant quality isn't supported: 0.25 bit per pixel
+    // Some encoders only honor the bitrate. Preserve the old target at 85% and
+    // double it per 15 points, with the same 400 Mbps ceiling.
     const double bits = double(g_width) * g_height * g_num / g_den * 0.25;
-    coded->SetUINT32(MF_MT_AVG_BITRATE, UINT32(bits < 4e6 ? 4e6 : bits > 4e8 ? 4e8 : bits));
+    const double scale = std::exp2((double(quality) - EncoderProtocol::kDefaultVideoQuality) / 15.0);
+    const double target = (bits < 4e6 ? 4e6 : bits > 4e8 ? 4e8 : bits) * scale;
+    coded->SetUINT32(MF_MT_AVG_BITRATE, UINT32(target > 4e8 ? 4e8 : target));
     coded->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
     raw->SetUINT32(MF_MT_DEFAULT_STRIDE, g_width);
     if (FAILED(hr = g_writer->AddStream(coded.Get(), &g_stream)) || FAILED(hr = MFCreateAttributes(&params, 4)))
         return hr;
     params->SetUINT32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_Quality);
-    params->SetUINT32(CODECAPI_AVEncCommonQuality, kQuality);
+    params->SetUINT32(CODECAPI_AVEncCommonQuality, quality);
     params->SetUINT32(CODECAPI_AVEncMPVGOPSize, (g_num + g_den / 2) / g_den); // a full picture every second, for scrubbing in editors
     if (FAILED(hr = g_writer->SetInputMediaType(g_stream, raw.Get(), params.Get())))
         return hr;
@@ -185,7 +189,7 @@ static bool Publish(const std::wstring& file)
     }
 }
 
-bool Video::Open(const wchar_t* path, int width, int height, uint32_t fpsNum, uint32_t fpsDen)
+bool Video::Open(const wchar_t* path, int width, int height, uint32_t fpsNum, uint32_t fpsDen, uint32_t quality)
 {
     if (!Start() || g_writer || !fpsNum || !fpsDen || width <= 0 || height <= 0)
         return false;
@@ -197,7 +201,7 @@ bool Video::Open(const wchar_t* path, int width, int height, uint32_t fpsNum, ui
     g_path = path;
     if (!ReserveTemp(g_temp))
         return false;
-    if (SUCCEEDED(OpenWriter(g_temp.c_str())))
+    if (SUCCEEDED(OpenWriter(g_temp.c_str(), quality)))
         return true;
     g_writer.Reset();
     DeleteFileW(g_temp.c_str());
@@ -355,7 +359,7 @@ bool Video::CanEncode()
     if (!n || n >= MAX_PATH)
         return false;
     constexpr int w = 640, h = 360;
-    if (!Open(dir, w, h, 24, 1))
+    if (!Open(dir, w, h, 24, 1, EncoderProtocol::kDefaultVideoQuality))
         return false;
     const std::vector<uint8_t> grey(FrameBytes(w, h), 128);
     bool ok = true;
