@@ -6,6 +6,7 @@
 #include <TrampolineHook.h>
 #include "hookSwitch.h"
 #include "smartKeyDrag.h"
+#include "graphKeyRelease.h"
 #include "liveOptions.h"
 
 // ------------------ Handle smarter graph editor key dragging (smartKeyDrag) ------------------
@@ -26,18 +27,14 @@ constexpr UINT_PTR kTimerId = 1;
 // Key drags actually go through CMoveGraphEditorKeysOperation Move/End, not mouseMoveEvent
 // op+0x14 = window's ICSFMOperationWidget (window+0x24), window+0x98 = CQGraphEditorView
 constexpr uintptr_t kOpMove = 0x197050;
-constexpr uintptr_t kOpEnd = 0x197150;
 constexpr uint32_t kOpWidget = 0x14;
 constexpr uint32_t kWidgetToWnd = 0x24;
 constexpr uint32_t kWndView = 0x98;
 constexpr uintptr_t kViewVtable = 0xAAE45C; // CQGraphEditorView main vtable
 
 using fnOpMove = void(__thiscall*)(void* op, int* pos, int modifiers);
-using fnOpEnd = void(__thiscall*)(void* op, int* pos, int modifiers, int a4);
 static fnOpMove oOpMove = nullptr;
-static fnOpEnd oOpEnd = nullptr;
 static TrampolineHook g_opMoveHook;
-static TrampolineHook g_opEndHook;
 
 using fnMouseEvent = void(__thiscall*)(void* view, void* event);
 static fnMouseEvent oMouseMove = nullptr;
@@ -251,7 +248,7 @@ static void __fastcall hkOpMove(void* op, void* /*edx*/, int* pos, int modifiers
     Hold(view, mode);
 }
 
-static void __fastcall hkOpEnd(void* op, void* /*edx*/, int* pos, int modifiers, int a4)
+static void BeforeKeyRelease(void* op)
 {
     // End applies the final pos itself so a pending move is stale
     if (g_pend.op == op)
@@ -259,7 +256,6 @@ static void __fastcall hkOpEnd(void* op, void* /*edx*/, int* pos, int modifiers,
         g_pend.pending = false;
         g_pend.op = nullptr;
     }
-    oOpEnd(op, pos, modifiers, a4);
 }
 
 static void __fastcall hkMouseReleaseEvent(void* view, void* /*edx*/, void* event)
@@ -298,18 +294,20 @@ bool InstallSmartKeyDrag()
     oMouseMove = g_moveHook.GetOriginal<fnMouseEvent>();
 
     static const unsigned char kOpMovePrologue[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x18}; // sub esp,18h
-    static const unsigned char kOpEndPrologue[] = {0x55, 0x8B, 0xEC, 0x8B, 0x41, 0x14}; // mov eax,[ecx+14h]
-    if (std::memcmp(reinterpret_cast<void*>(ifm_base + kOpMove), kOpMovePrologue, 6) == 0 &&
-        std::memcmp(reinterpret_cast<void*>(ifm_base + kOpEnd), kOpEndPrologue, 6) == 0 &&
-        g_opEndHook.Install(ifm_base + kOpEnd, (void*)&hkOpEnd, 6))
+    if (std::memcmp(reinterpret_cast<void*>(ifm_base + kOpMove), kOpMovePrologue, 6) != 0 ||
+        !GraphKeyRelease::Subscribe(ifm_base, GraphKeyRelease::Phase::Before, &BeforeKeyRelease))
     {
-        oOpEnd = g_opEndHook.GetOriginal<fnOpEnd>();
-        if (g_opMoveHook.Install(ifm_base + kOpMove, (void*)&hkOpMove, 6))
-            oOpMove = g_opMoveHook.GetOriginal<fnOpMove>();
-        else
-            g_opEndHook.Remove();
+        LOG("smart key drag: mouse events only, key move or shared release unavailable\n");
+        return false;
     }
-    LOG("smart key drag installed\n");
+    if (!g_opMoveHook.Install(ifm_base + kOpMove, (void*)&hkOpMove, 6))
+    {
+        GraphKeyRelease::Unsubscribe();
+        LOG("smart key drag: mouse events only, key move hook failed\n");
+        return false;
+    }
+    oOpMove = g_opMoveHook.GetOriginal<fnOpMove>();
+    LOG("smart key drag installed (mouse events and key operations, shared key release)\n");
     return true;
 }
 
@@ -318,7 +316,25 @@ void RefreshSmartKeyDragHooks()
 {
     if (!Opt::smartKeyDrag && g_pend.pending)
         Apply();
-    for (TrampolineHook* h : {&g_moveHook, &g_releaseHook, &g_opMoveHook, &g_opEndHook})
+    // The shared release must stay in place for Graphfix, even with smart dragging off.
+    for (TrampolineHook* h : {&g_moveHook, &g_releaseHook, &g_opMoveHook})
         Switch(*h, Opt::smartKeyDrag);
+}
+
+void ShutdownSmartKeyDrag()
+{
+    g_pend = {};
+    if (g_timerWnd)
+    {
+        KillTimer(g_timerWnd, kTimerId);
+        DestroyWindow(g_timerWnd);
+        UnregisterClassW(L"optifilm_smartKeyDrag", GetModuleHandleW(nullptr));
+        g_timerWnd = nullptr;
+        g_timerArmed = false;
+    }
+    g_opMoveHook.Remove();
+    g_moveHook.Remove();
+    g_releaseHook.Remove();
+    GraphKeyRelease::Unsubscribe();
 }
 // -----------------------------------------------------------------------------

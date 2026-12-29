@@ -277,8 +277,10 @@ static void __fastcall hkReadSurface(void* self, void*, IDirect3DSurface9* surfa
 // ---- windows ----
 using fnFind = void*(__cdecl*)(HWND window);
 using fnSetUpdates = void(__thiscall*)(void* widget, bool on);
+using fnUpdatesEnabled = bool(__thiscall*)(void* widget);
 static fnFind QWidget_find = nullptr;
 static fnSetUpdates QWidget_setUpdatesEnabled = nullptr;
+static fnUpdatesEnabled QWidget_updatesEnabled = nullptr;
 struct Frozen
 {
     HWND hwnd;
@@ -288,11 +290,12 @@ static std::vector<Frozen> g_frozen;
 static int* g_syncValue = nullptr; // mat_forcehardwaresync's int, while it's ours
 static int g_syncWas = 0;
 static bool g_quiet = false;
+static bool g_fastExport = false;
 
 static BOOL CALLBACK FreezeWindow(HWND hwnd, LPARAM progress)
 {
     void* w = QWidget_find(hwnd);
-    if (!w || w == reinterpret_cast<void*>(progress) || !IsWindowVisible(hwnd))
+    if (!w || w == reinterpret_cast<void*>(progress) || !IsWindowVisible(hwnd) || !QWidget_updatesEnabled(w))
         return TRUE;
     QWidget_setUpdatesEnabled(w, false);
     g_frozen.push_back({hwnd, w});
@@ -305,7 +308,7 @@ static void GoQuiet(void* progress)
     if (g_quiet)
         return;
     g_quiet = true;
-    if (QWidget_find && QWidget_setUpdatesEnabled)
+    if (QWidget_find && QWidget_setUpdatesEnabled && QWidget_updatesEnabled)
         EnumThreadWindows(GetCurrentThreadId(), FreezeWindow, reinterpret_cast<LPARAM>(progress));
     if (const uintptr_t ms = reinterpret_cast<uintptr_t>(GetModuleHandleA("materialsystem.dll")))
     {
@@ -352,7 +355,7 @@ static void BeforeRead(SafetyHookContext& ctx)
 {
     DropCurrent();
     g_window = nullptr;
-    g_armed = Opt::fastExport && SfmExportingMovie() && *reinterpret_cast<const int*>(ctx.ebp - 0x314) == kVideoTargetPng &&
+    g_armed = g_fastExport && SfmExportingMovie() && *reinterpret_cast<const int*>(ctx.ebp - 0x314) == kVideoTargetPng &&
               !ShotNameInPicture(ctx.esi) && g_ready();
 }
 
@@ -368,7 +371,7 @@ static void BeforeSwap(SafetyHookContext& ctx)
 
 static bool Quiet()
 {
-    return Opt::fastExport && SfmExportingMovie();
+    return g_fastExport && SfmExportingMovie();
 }
 
 static void __fastcall hkPreview(void* window, void*, const unsigned char* pixels, int w, int h)
@@ -395,7 +398,7 @@ static void __fastcall hkPreview(void* window, void*, const unsigned char* pixel
 static void* __fastcall hkProgressWindow(void* self, void*, void* parent, const char* title, void* doc, int w, int h)
 {
     void* result = g_windowHook.thiscall<void*>(self, parent, title, doc, w, h);
-    if (Opt::fastExport)
+    if (g_fastExport)
         RunPythonString("import __main__\nif hasattr(__main__, '_optifilm_progress'): __main__._optifilm_progress()\n");
     return result;
 }
@@ -438,7 +441,10 @@ bool ReadbackTookFrame(void* name, int quality)
     g_current = nullptr;
     if (!s)
     {
-        if (!g_onCard.empty() || Sending())
+        AcquireSRWLockShared(&g_lock);
+        const bool sending = Sending();
+        ReleaseSRWLockShared(&g_lock);
+        if (!g_onCard.empty() || sending)
             FinishReadback(); // this one goes SFM's way, the ones before it first
         return false;
     }
@@ -454,6 +460,8 @@ bool ReadbackTookFrame(void* name, int quality)
 void ReadbackExportOver()
 {
     FinishReadback();
+    g_window = nullptr;
+    g_armed = g_fastExport = false; // don't freeze again during SFM's own EndLayoff
     EndQuiet();
 }
 
@@ -483,6 +491,7 @@ bool InstallFrameReadback(bool (*ready)(), void (*send)(const ReadbackFrame& fra
     {
         QWidget_find = reinterpret_cast<fnFind>(GetProcAddress(qtGui, "?find@QWidget@@SAPAV1@PAUHWND__@@@Z"));
         QWidget_setUpdatesEnabled = reinterpret_cast<fnSetUpdates>(GetProcAddress(qtGui, "?setUpdatesEnabled@QWidget@@QAEX_N@Z"));
+        QWidget_updatesEnabled = reinterpret_cast<fnUpdatesEnabled>(GetProcAddress(qtGui, "?updatesEnabled@QWidget@@QBE_NXZ"));
     }
     g_sender = CreateThread(nullptr, 0, Sender, nullptr, 0, nullptr);
     if (!g_sender)
@@ -510,14 +519,11 @@ bool InstallFrameReadback(bool (*ready)(), void (*send)(const ReadbackFrame& fra
     return bool(g_beforeReadHook);
 }
 
-// main thread, never inside a frame write
+// main thread, between exports only. preview visibility stays live
 void RefreshFrameReadbackHooks()
 {
-    if (!g_beforeReadHook)
-        return;
-    if (!SfmExportingMovie())
-        ReadbackExportOver();
-    const bool on = Opt::fastExport || SfmExportingMovie(); // switched off during an export: BeforeRead just stops taking frames
+    const bool on = Opt::fastExport && bool(g_beforeReadHook);
+    g_fastExport = on;
     Switch(g_createHook, on);
     Switch(g_readHook, on);
     Switch(g_previewHook, on);

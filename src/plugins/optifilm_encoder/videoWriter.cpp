@@ -20,8 +20,8 @@
 
 // ------------------ Handle writing the export as one H.265 .mp4 ------------------
 // windows' media foundation does the work: it uses the encoder in the graphics card (nvidia, amd, intel) and writes the mp4
-// SFM only finishes its wav after the last frame, so the picture goes into <name>.video.mp4 first and gets copied into the
-// real file together with the sound at the end (no second encode). no sound = that file just gets renamed
+// SFM only finishes its wav after the last frame. Keep the picture and the mux in private
+// files beside the destination. Publish by rename only after the writer has finished.
 
 using Microsoft::WRL::ComPtr;
 
@@ -154,6 +154,37 @@ bool Video::IsOpen()
     return g_writer != nullptr;
 }
 
+// Reserve the name first. Neither a previous export nor a user's <name>.video.mp4 is ours to delete.
+static bool ReserveTemp(std::wstring& path)
+{
+    GUID id;
+    wchar_t tag[40];
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, tag, 40))
+        return false;
+    const std::wstring candidate = g_path.substr(0, g_path.find_last_of(L"\\/") + 1) + L"optifilm-" + tag + L".mp4";
+    HANDLE file = CreateFileW(candidate.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    CloseHandle(file);
+    path = candidate;
+    return true;
+}
+
+// Another export could have taken the chosen name in the meantime. Never replace it.
+static bool Publish(const std::wstring& file)
+{
+    std::wstring dest = g_path;
+    for (int i = 2; ; ++i)
+    {
+        if (MoveFileW(file.c_str(), dest.c_str()))
+            return true;
+        const DWORD error = GetLastError();
+        if ((error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) || i > 999)
+            return false; // leave the finished file for recovery
+        dest = g_path.substr(0, g_path.rfind(L'.')) + L" (" + std::to_wstring(i) + L").mp4";
+    }
+}
+
 bool Video::Open(const wchar_t* path, int width, int height, uint32_t fpsNum, uint32_t fpsDen)
 {
     if (!Start() || g_writer || !fpsNum || !fpsDen || width <= 0 || height <= 0)
@@ -164,7 +195,8 @@ bool Video::Open(const wchar_t* path, int width, int height, uint32_t fpsNum, ui
     g_den = fpsDen;
     g_frames = 0;
     g_path = path;
-    g_temp = g_path.substr(0, g_path.rfind(L'.')) + L".video.mp4";
+    if (!ReserveTemp(g_temp))
+        return false;
     if (SUCCEEDED(OpenWriter(g_temp.c_str())))
         return true;
     g_writer.Reset();
@@ -280,7 +312,7 @@ static HRESULT AddSound(const wchar_t* video, const wchar_t* wav, const wchar_t*
     return writer->Finalize();
 }
 
-bool Video::Close(const wchar_t* wav)
+static bool FinalizePicture()
 {
     if (!g_writer)
         return false;
@@ -291,36 +323,47 @@ bool Video::Close(const wchar_t* wav)
         DeleteFileW(g_temp.c_str());
         return false;
     }
-    if (wav && *wav && GetFileAttributesW(wav) != INVALID_FILE_ATTRIBUTES)
+    return true;
+}
+
+bool Video::Close(const wchar_t* wav)
+{
+    if (!FinalizePicture())
+        return false;
+    if (wav && *wav)
     {
-        if (SUCCEEDED(AddSound(g_temp.c_str(), wav, g_path.c_str())))
+        std::wstring mux;
+        if (ReserveTemp(mux))
         {
-            DeleteFileW(g_temp.c_str());
-            return true;
+            if (SUCCEEDED(AddSound(g_temp.c_str(), wav, mux.c_str())))
+            {
+                DeleteFileW(g_temp.c_str());
+                return Publish(mux);
+            }
+            DeleteFileW(mux.c_str());
         }
-        // the picture is fine, better a silent video (the wav is still there) than none
-        DeleteFileW(g_path.c_str());
-        MoveFileExW(g_temp.c_str(), g_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        Publish(g_temp); // silent picture, report failure so the WAV stays
         return false;
     }
-    return MoveFileExW(g_temp.c_str(), g_path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+    return Publish(g_temp);
 }
 
 bool Video::CanEncode()
 {
-    wchar_t dir[MAX_PATH], path[MAX_PATH + 64];
-    if (!GetTempPathW(MAX_PATH, dir))
+    wchar_t dir[MAX_PATH];
+    const DWORD n = GetTempPathW(MAX_PATH, dir);
+    if (!n || n >= MAX_PATH)
         return false;
-    swprintf_s(path, L"%soptifilm_test_%u.mp4", dir, GetCurrentProcessId());
     constexpr int w = 640, h = 360;
-    if (!Open(path, w, h, 24, 1))
+    if (!Open(dir, w, h, 24, 1))
         return false;
     const std::vector<uint8_t> grey(FrameBytes(w, h), 128);
     bool ok = true;
     for (int i = 0; i < 5; ++i)
         ok = WriteFrame(grey.data()) && ok;
-    ok = Close(nullptr) && ok;
-    DeleteFileW(path);
+    if (!FinalizePicture())
+        return false;
+    DeleteFileW(g_temp.c_str());
     return ok;
 }
 // -----------------------------------------------------------------------------

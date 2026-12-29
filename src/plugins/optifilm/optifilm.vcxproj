@@ -18,6 +18,7 @@
     <ClCompile Include="WarnOverlay.cpp" />
     <ClCompile Include="pythonBridge.cpp" />
     <ClCompile Include="smartKeyDrag.cpp" />
+    <ClCompile Include="graphKeyRelease.cpp" />
     <ClCompile Include="pathBatch.cpp" />
     <ClCompile Include="repaintFixes.cpp" />
     <ClCompile Include="playheadRepaint.cpp" />
@@ -52,6 +53,7 @@
     <ClInclude Include="WarnOverlay.h" />
     <ClInclude Include="pythonBridge.h" />
     <ClInclude Include="smartKeyDrag.h" />
+    <ClInclude Include="graphKeyRelease.h" />
     <ClInclude Include="pathBatch.h" />
     <ClInclude Include="repaintFixes.h" />
     <ClInclude Include="playheadRepaint.h" />
