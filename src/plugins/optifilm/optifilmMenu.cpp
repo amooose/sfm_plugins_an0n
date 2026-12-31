@@ -323,9 +323,12 @@ def _of_main():
             # the boxes show the saved settings. F6 flips things without touching the cfg,
             # showing those here would get them saved with the next change, so they only get a note
             flipped = False
+            multicore_available = True
             try:
                 import ctypes
-                live = ctypes.CDLL(DLL).Optifilm_GetOption
+                plugin = ctypes.CDLL(DLL)
+                multicore_available = bool(plugin.Optifilm_MulticoreAvailable())
+                live = plugin.Optifilm_GetOption
                 live.restype = ctypes.c_int
                 for k in vals:
                     if vals[k] in ('0', '1') and live(k) in (0, 1) and live(k) != int(vals[k]):
@@ -381,6 +384,10 @@ def _of_main():
                 elif v in ('0', '1') and key not in NUMBERS:
                     w = QtGui.QCheckBox(label)
                     w.setChecked(v == '1')
+                    if key in ('multicoreViewport', 'multicoreExport') and not multicore_available:
+                        w.setEnabled(False)
+                        w.setText(label + ' (unavailable)')
+                        desc = 'Multicore setup failed. Check the SFM console for details. Your saved setting is preserved.'
                     bl.addWidget(w)
                 else:
                     row = QtGui.QHBoxLayout()

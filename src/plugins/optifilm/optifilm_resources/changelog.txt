@@ -41,6 +41,7 @@ fontsize=14
 	**Faster motion editor curves**: Moving a control with a lot of samples no longer lags while the motion editor is open.
 
 **Multicore rendering (experimental, off by default)**
+	**StudioRender compatibility**: Optifilm recognizes 'sfm-engine-rebuilt'. Multicore viewport and export use the rebuilt renderer's native flex handling.
 	**Multicore viewport**: Enables multicore rendering. Large FPS increase but potentially unstable. More FPS in the scenes when the CPU is the limit.
 	**Multicore export**: The same for movie and image sequence exports.
 

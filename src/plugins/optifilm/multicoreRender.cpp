@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include "safetyhook.hpp"
 #include "hookLifetime.h"
 #include "plugin.h"
@@ -225,14 +226,15 @@ static bool CallGoesTo(uintptr_t site, BYTE opcode, uintptr_t target)
     return at[0] == opcode && site + 5 + *reinterpret_cast<const int32_t*>(at + 1) == target;
 }
 
-static void RedirectCall(uintptr_t site, void* target)
+static bool RedirectCall(uintptr_t site, void* target)
 {
     DWORD old = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(site + 1), 4, PAGE_EXECUTE_READWRITE, &old))
-        return;
+        return false;
     *reinterpret_cast<int32_t*>(site + 1) = static_cast<int32_t>(reinterpret_cast<uintptr_t>(target) - (site + 5));
     VirtualProtect(reinterpret_cast<void*>(site + 1), 4, old, &old);
     FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(site), 5);
+    return true;
 }
 
 static bool InstallBlockHooks(uintptr_t matsys)
@@ -240,8 +242,13 @@ static bool InstallBlockHooks(uintptr_t matsys)
     const uintptr_t init = matsys + kStackInit, term = matsys + kStackTerm;
     if (!CallGoesTo(matsys + kVertexInitCall, 0xE8, init) || !CallGoesTo(matsys + kVertexTermCall, 0xE8, term))
         return false;
-    RedirectCall(matsys + kVertexInitCall, &hkBlockInit);
-    RedirectCall(matsys + kVertexTermCall, &hkBlockTerm);
+    if (!RedirectCall(matsys + kVertexInitCall, &hkBlockInit))
+        return false;
+    if (!RedirectCall(matsys + kVertexTermCall, &hkBlockTerm))
+    {
+        RedirectCall(matsys + kVertexInitCall, reinterpret_cast<void*>(init));
+        return false;
+    }
     // SFM still frees them after we're gone
     atexit([] {
         if (reinterpret_cast<uintptr_t>(GetModuleHandleW(L"materialsystem.dll")) != g_matsys || !g_matsys)
@@ -272,13 +279,55 @@ static int __stdcall hkMakeMorph(void* model, uintptr_t* mesh, void* vtxMesh, vo
     return 0;
 }
 
-static bool InstallMorphHook()
+// The rebuilt renderer handles queued morph creation itself. Ask the engine for the
+// registered ConVar, not the command line or a string found somewhere in the DLL.
+static bool HasRebuiltStudioMarker(HMODULE studio)
 {
-    const uintptr_t studio = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"studiorender.dll"));
+    const HMODULE vstdlib = GetModuleHandleW(L"vstdlib.dll");
+    const auto factory = vstdlib ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(vstdlib, "CreateInterface")) : nullptr;
+    void* cvar = factory ? factory("VEngineCvar007", nullptr) : nullptr;
+    if (!cvar)
+        return false;
+
+    // SFM's ICvar::FindVar (slot 15) excludes console commands. The marker is a
+    // static ConVar in studiorender.dll, so a same-named variable elsewhere doesn't qualify.
+    using FindVar = const BYTE* (__thiscall*)(void*, const char*);
+    const auto findVar = reinterpret_cast<FindVar>((*reinterpret_cast<void***>(cvar))[15]);
+    const BYTE* marker = findVar(cvar, "studiorender_build_fp");
+    MEMORY_BASIC_INFORMATION info{};
+    if (!marker || !VirtualQuery(marker, &info, sizeof(info)) || info.AllocationBase != studio)
+        return false;
+
+    // Use the declared default, independent of user edits and of the build's version format.
+    const auto fingerprint = *reinterpret_cast<const char* const*>(marker + 0x20); // ConVar::m_pszDefaultValue (x86)
+    return fingerprint && fingerprint[std::strspn(fingerprint, " \t\r\n")] != '\0';
+}
+
+static bool PrepareStudioRender()
+{
+    const HMODULE module = GetModuleHandleW(L"studiorender.dll");
+    if (!module)
+        return false;
+    if (HasRebuiltStudioMarker(module))
+    {
+        LOG("multicore: rebuilt StudioRender detected via studiorender_build_fp, using native morph handling\n");
+        return true;
+    }
+
+    // Only the original Valve implementation needs this hook. An unknown build
+    // may not even map the two instruction sequences at the expected offsets.
+    const uintptr_t studio = reinterpret_cast<uintptr_t>(module);
+    const auto matches = [module, studio](uintptr_t offset, const BYTE* bytes, size_t size) {
+        const auto at = reinterpret_cast<const BYTE*>(studio + offset);
+        MEMORY_BASIC_INFORMATION info{};
+        return VirtualQuery(at, &info, sizeof(info)) && info.AllocationBase == module &&
+               info.State == MEM_COMMIT && (info.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) &&
+               !(info.Protect & PAGE_GUARD) && studio + offset + size <= reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize &&
+               std::memcmp(at, bytes, size) == 0;
+    };
     static const BYTE kMorphStart[] = {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x50, 0x01, 0x00, 0x00};
     static const BYTE kNoMorph[] = {0xC7, 0x46, 0x28, 0x00, 0x00, 0x00, 0x00}; // mov [esi+28h],0
-    if (!studio || memcmp(reinterpret_cast<void*>(studio + kMakeMorph), kMorphStart, sizeof(kMorphStart)) != 0 ||
-        memcmp(reinterpret_cast<void*>(studio + 0x54A73), kNoMorph, sizeof(kNoMorph)) != 0)
+    if (!matches(kMakeMorph, kMorphStart, sizeof(kMorphStart)) || !matches(0x54A73, kNoMorph, sizeof(kNoMorph)))
         return false;
     g_morphHook = safetyhook::create_inline(reinterpret_cast<void*>(studio + kMakeMorph), reinterpret_cast<void*>(&hkMakeMorph),
                                             safetyhook::InlineHook::StartDisabled);
@@ -389,6 +438,11 @@ void InstallMulticoreRender()
         LOG("multicore viewport: shaderapidx9.dll / materialsystem.dll doesn't match, not installed\n");
         return;
     }
+    if (!PrepareStudioRender())
+    {
+        LOG("multicore viewport and export unavailable: unsupported studiorender.dll or morph hook failed\n");
+        return;
+    }
     g_engine = engine;
     g_matsys = matsys;
     g_mainThread = GetCurrentThreadId();
@@ -399,16 +453,6 @@ void InstallMulticoreRender()
     if (!g_setViewHook || !g_windowSizeHook)
     {
         LOG("multicore viewport: window hooks failed, not installed\n");
-        return;
-    }
-    if (!InstallBlockHooks(matsys))
-    {
-        LOG("multicore viewport: materialsystem.dll doesn't match, big maps and sessions would crash, not installed\n");
-        return;
-    }
-    if (!InstallMorphHook())
-    {
-        LOG("multicore viewport: studiorender.dll doesn't match, models with flexes would crash, not installed\n");
         return;
     }
     if (!InstallVguiPaintHook())
@@ -426,13 +470,27 @@ void InstallMulticoreRender()
         LOG("multicore viewport: override materials would get wrong colors, not installed\n");
         return;
     }
-    g_mapLoadHook = safetyhook::create_mid(reinterpret_cast<void*>(engine + kAfterMapLoad), OnMapLoaded);
+    // All hooks above start disabled. Only redirect the vertex calls once every
+    // prerequisite succeeded. RefreshMulticoreRender uses g_mapLoadHook as the ready flag.
+    auto mapLoad = safetyhook::create_mid(reinterpret_cast<void*>(engine + kAfterMapLoad), OnMapLoaded,
+                                          safetyhook::MidHook::StartDisabled);
+    if (!mapLoad || !InstallBlockHooks(matsys))
+    {
+        LOG("multicore viewport and export unavailable: map-load or vertex block hooks failed\n");
+        return;
+    }
+    g_mapLoadHook = std::move(mapLoad);
     atexit([] {
         ForgetIfTargetUnloaded(g_mapLoadHook);
         ForgetIfTargetUnloaded(g_setViewHook);
         ForgetIfTargetUnloaded(g_windowSizeHook);
     });
-    LOG("multicore viewport %s\n", g_mapLoadHook ? "installed" : "failed");
+    LOG("multicore viewport installed\n");
+}
+
+extern "C" __declspec(dllexport) int Optifilm_MulticoreAvailable()
+{
+    return g_mapLoadHook ? 1 : 0;
 }
 
 // only waits, we stay in the queued mode
@@ -576,7 +634,7 @@ void RefreshMulticoreRender()
     Switch(g_mapLoadHook, Opt::multicoreViewport);
     if (Opt::multicoreViewport || Opt::multicoreExport)
     {
-        Switch(g_morphHook, true); // stays in, same reason as the two below
+        Switch(g_morphHook, true); // Valve only. Switch ignores an empty hook on rebuilt StudioRender.
         Switch(g_vguiPaintHook, true); // same, only does something while the queued mode is on
     }
     if (Opt::multicoreViewport)
