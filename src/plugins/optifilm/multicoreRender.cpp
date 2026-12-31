@@ -9,6 +9,7 @@
 #include "liveOptions.h"
 #include "multicoreRender.h"
 #include "multicoreMaterials.h"
+#include "optifilmTier1.h"
 
 // ------------------ Handle drawing the viewport on a second core (multicoreViewport) ------------------
 // source can record a frame's draw calls on the main thread and send them to the GPU from another one (mat_queue_mode 2)
@@ -277,30 +278,6 @@ static int __stdcall hkMakeMorph(void* model, uintptr_t* mesh, void* vtxMesh, vo
         return g_morphHook.unsafe_stdcall<int>(model, mesh, vtxMesh, stripGroup);
     mesh[kMeshMorph] = 0;
     return 0;
-}
-
-// The rebuilt renderer handles queued morph creation itself. Ask the engine for the
-// registered ConVar, not the command line or a string found somewhere in the DLL.
-static bool HasRebuiltStudioMarker(HMODULE studio)
-{
-    const HMODULE vstdlib = GetModuleHandleW(L"vstdlib.dll");
-    const auto factory = vstdlib ? reinterpret_cast<CreateInterfaceFn>(GetProcAddress(vstdlib, "CreateInterface")) : nullptr;
-    void* cvar = factory ? factory("VEngineCvar007", nullptr) : nullptr;
-    if (!cvar)
-        return false;
-
-    // SFM's ICvar::FindVar (slot 15) excludes console commands. The marker is a
-    // static ConVar in studiorender.dll, so a same-named variable elsewhere doesn't qualify.
-    using FindVar = const BYTE* (__thiscall*)(void*, const char*);
-    const auto findVar = reinterpret_cast<FindVar>((*reinterpret_cast<void***>(cvar))[15]);
-    const BYTE* marker = findVar(cvar, "studiorender_build_fp");
-    MEMORY_BASIC_INFORMATION info{};
-    if (!marker || !VirtualQuery(marker, &info, sizeof(info)) || info.AllocationBase != studio)
-        return false;
-
-    // Use the declared default, independent of user edits and of the build's version format.
-    const auto fingerprint = *reinterpret_cast<const char* const*>(marker + 0x20); // ConVar::m_pszDefaultValue (x86)
-    return fingerprint && fingerprint[std::strspn(fingerprint, " \t\r\n")] != '\0';
 }
 
 static bool PrepareStudioRender()

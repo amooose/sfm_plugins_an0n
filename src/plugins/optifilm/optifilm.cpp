@@ -23,6 +23,7 @@
 #include "hookLifetime.h"
 #include "pathThrottle.h"
 #include "optifilmMenu.h"
+#include "optifilmTier1.h"
 #include "liveOptions.h"
 #include "playbackFps.h"
 #include "attrNameCache.h"
@@ -42,7 +43,11 @@ volatile ULONG g_lastFaultTick = 0;
 class CPlugin_Optifilm : public IServerPluginCallbacks
 {
     bool Load(CreateInterfaceFn interfaceFactory, CreateInterfaceFn gameServerFactory) override;
-    void Unload(void) override { ShutdownSmartKeyDrag(); }
+    void Unload(void) override
+    {
+        ShutdownSmartKeyDrag();
+        DisconnectOptifilmTier1();
+    }
     void Pause(void) override {}
     void UnPause(void) override {}
     const char* GetPluginDescription(void) override { return "Optifilm Patch"; }
@@ -781,6 +786,7 @@ bool CPlugin_Optifilm::Load(CreateInterfaceFn interfaceFactory, CreateInterfaceF
         return false;
     }
 
+    ConnectOptifilmTier1(interfaceFactory);
     cleanupPlugins(std::string(PLUGIN_NAME));
     Config cfg;
     cfg.Load("optifilm.cfg");
