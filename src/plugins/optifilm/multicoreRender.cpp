@@ -10,6 +10,7 @@
 #include "multicoreRender.h"
 #include "multicoreMaterials.h"
 #include "optifilmTier1.h"
+#include "playbackFps.h"
 
 // ------------------ Handle drawing the viewport on a second core (multicoreViewport) ------------------
 // source can record a frame's draw calls on the main thread and send them to the GPU from another one (mat_queue_mode 2)
@@ -40,6 +41,7 @@ static SafetyHookMid g_mapLoadHook;
 static SafetyHookInline g_setViewHook, g_windowSizeHook;
 static uintptr_t g_engine = 0, g_matsys = 0;
 static bool g_allowed = false; // we turned it on
+static unsigned g_singleThreadedExports = 0; // the save and progress dialogs can process events
 static DWORD g_mainThread = 0;
 static HWND g_mainView = nullptr; // last window the main thread asked for, the device gets it later
 
@@ -356,6 +358,8 @@ static void SetQueueMode(int mode)
 
 static void Allow(bool on)
 {
+    if (on && (g_singleThreadedExports || SfmExportingPoster()))
+        return;
     if (on && !GrowRenderData())
     {
         LOG("multicore viewport: no room for its memory, stays off\n");
@@ -495,12 +499,41 @@ void MulticoreTakeOver()
 // the viewport is back on two a frame after the export
 constexpr uintptr_t kExportFrame = 0x2B75E3; // ifm.dll, movie / image sequence, one picture, before its sample loop
 constexpr uintptr_t kPosterStep = 0x2B7DE0; // ifm.dll, poster, start of the function with its sample loop
+constexpr uintptr_t kExportImage = 0xA1AF0; // ifm.dll, Image and Image to Clipboard
 
-static SafetyHookMid g_exportHook, g_posterHook, g_sampleHook, g_samplesDoneHook;
+static SafetyHookMid g_exportHook, g_sampleHook, g_samplesDoneHook;
+static SafetyHookInline g_posterHook, g_imageHook;
 
-static void BeforeSamples(safetyhook::Context32&)
+// ForceSingleThreaded expires at EndFrame. Keep queuing disabled across nested Qt events.
+struct SingleThreadedExport
 {
-    MulticoreTakeOver();
+    SingleThreadedExport()
+    {
+        ++g_singleThreadedExports;
+        if (g_allowed)
+            Allow(false);
+    }
+
+    ~SingleThreadedExport()
+    {
+        --g_singleThreadedExports;
+        if (Opt::multicoreViewport && !g_allowed)
+            Allow(true);
+    }
+};
+
+// Allow also checks SFM's poster flag between steps, until completion or cancellation.
+static void __fastcall hkPosterStep(void* doc, void* /*edx*/, void* settings, void* clip)
+{
+    SingleThreadedExport single;
+    g_posterHook.unsafe_thiscall<void>(doc, settings, clip);
+}
+
+// SFM holds BeginRender across the file dialog. Both ends must run on the same thread.
+static void __fastcall hkExportImage(void* self, void* /*edx*/, bool clipboard)
+{
+    SingleThreadedExport single;
+    g_imageHook.unsafe_thiscall<void>(self, clipboard);
 }
 
 static void BeforePicture(safetyhook::Context32&)
@@ -582,25 +615,31 @@ static bool InstallExportHooks()
     const uintptr_t ifm = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"ifm.dll"));
     static const BYTE kExportStart[] = {0x8B, 0xCE, 0x89, 0x86, 0xD0, 0x06, 0x00, 0x00}; // mov ecx,esi; mov [esi+6D0h],eax
     static const BYTE kPosterStart[] = {0x55, 0x8B, 0xEC, 0x56, 0x57, 0x8B, 0xF9, 0x80, 0xBF, 0x94, 0x06, 0x00, 0x00};
+    static const BYTE kImageStart[] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x44, 0xA1};
     // mov edx,[ecx]; mov eax,[edx+0C8h], after the 6 byte load of enginetools / mov edx,[ebp-148h]
     static const BYTE kSampleStart[] = {0x8B, 0x11, 0x8B, 0x82, 0xC8, 0x00, 0x00, 0x00, 0x51, 0xF3, 0x0F, 0x11, 0x04, 0x24};
     static const BYTE kDoneStart[] = {0x8B, 0x95, 0xB8, 0xFE, 0xFF, 0xFF};
     if (!ifm || memcmp(reinterpret_cast<void*>(ifm + kSample + 6), kSampleStart, sizeof(kSampleStart)) != 0 ||
         memcmp(reinterpret_cast<void*>(ifm + kSamplesDone), kDoneStart, sizeof(kDoneStart)) != 0 ||
         memcmp(reinterpret_cast<void*>(ifm + kExportFrame), kExportStart, sizeof(kExportStart)) != 0 ||
+        memcmp(reinterpret_cast<void*>(ifm + kExportImage), kImageStart, sizeof(kImageStart)) != 0 ||
         memcmp(reinterpret_cast<void*>(ifm + kPosterStep), kPosterStart, sizeof(kPosterStart)) != 0)
         return false;
     g_exportHook = safetyhook::create_mid(reinterpret_cast<void*>(ifm + kExportFrame), BeforePicture, safetyhook::MidHook::StartDisabled);
-    g_posterHook = safetyhook::create_mid(reinterpret_cast<void*>(ifm + kPosterStep), BeforeSamples, safetyhook::MidHook::StartDisabled);
+    g_posterHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm + kPosterStep), reinterpret_cast<void*>(&hkPosterStep),
+                                            safetyhook::InlineHook::StartDisabled);
+    g_imageHook = safetyhook::create_inline(reinterpret_cast<void*>(ifm + kExportImage), reinterpret_cast<void*>(&hkExportImage),
+                                           safetyhook::InlineHook::StartDisabled);
     g_sampleHook = safetyhook::create_mid(reinterpret_cast<void*>(ifm + kSample), BeforeSample, safetyhook::MidHook::StartDisabled);
     g_samplesDoneHook = safetyhook::create_mid(reinterpret_cast<void*>(ifm + kSamplesDone), SamplesDone, safetyhook::MidHook::StartDisabled);
     atexit([] {
         ForgetIfTargetUnloaded(g_exportHook);
         ForgetIfTargetUnloaded(g_posterHook);
+        ForgetIfTargetUnloaded(g_imageHook);
         ForgetIfTargetUnloaded(g_sampleHook);
         ForgetIfTargetUnloaded(g_samplesDoneHook);
     });
-    return g_exportHook && g_posterHook && g_sampleHook && g_samplesDoneHook;
+    return g_exportHook && g_posterHook && g_imageHook && g_sampleHook && g_samplesDoneHook;
 }
 // -----------------------------------------------------------------------------
 
@@ -621,6 +660,7 @@ void RefreshMulticoreRender()
         Switch(g_windowSizeHook, true);
         Switch(g_exportHook, true);
         Switch(g_posterHook, true);
+        Switch(g_imageHook, true);
     }
     static bool materials = false;
     if (materials != (Opt::multicoreViewport || Opt::multicoreExport))
