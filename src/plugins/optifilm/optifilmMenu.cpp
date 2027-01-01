@@ -88,7 +88,7 @@ def _of_main():
          "the last few frames (following the camera), so it's smooth without a static grain or shimmer. "
          "Much faster than SFM's AO, meant for previewing, exports always use SFM's own AO."),
         ('aoTemporalPercent', 'Temporal blend % (higher = less trailing on moving characters, more grain)',
-         'Decimals allowed, 0.5 to 100.'),
+         'Decimals allowed, 0.5 to 100. Usually do 0.5-3.0'),
         ('aoHalfResRaw', 'Fast preview AO (raw)',
          "Same speed-up without the extra smoothing: sharper, but the AO noise stays put while things move."),
         ('aoResolution', 'Fast preview AO resolution',
@@ -724,7 +724,7 @@ def _of_main():
         optifilm = ctypes.CDLL(DLL)
         optifilm.Optifilm_GetOption.restype = ctypes.c_int
         KEY = 'volumetricFastExport'
-        WHY = ("Renders volumetric lights a lot faster, but the exported frame isn't exactly the same as native SFM pixel for pixel, but honestly it is very hard to notice.\n\n"
+        WHY = ("Renders volumetric lights a lot faster, but the exported frame isn't exactly the same as native SFM pixel for pixel, but honestly it is very hard to notice in simple scenes. Complex scenes with many volumetric lights can appear buggy, so just turn it off if thats the case.\n\n"
                "The light beams are worked out at half resolution, with fewer slices per motion blur sample. "
                "Higher samples = hard to notice, Fewer = grainy-ish (or progressive refinement off) .\n\n"
                "Time savings scale with the amount of volumetric lights you have. 1 vol light cut by 5-13% of time. 5 lights render time was cut by 50%.\n"

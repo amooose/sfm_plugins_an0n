@@ -424,7 +424,7 @@ static void ReadOptions(Config& cfg)
     Opt::playheadRepaintTrim = cfg.GetBool("playheadRepaintTrim", true);
     Opt::volumetricCutFix = cfg.GetBool("volumetricCutFix", true);
     Opt::fastMotionCurves = cfg.GetBool("fastMotionCurves", true);
-    Opt::multicoreViewport = cfg.GetBool("multicoreViewport", false);
+    Opt::multicoreViewport = cfg.GetBool("multicoreViewport", true);
     Opt::multicoreExport = cfg.GetBool("multicoreExport", false);
     Opt::volumetricFast = cfg.GetBool("volumetricFast", false);
     Opt::volumetricFastExport = cfg.GetBool("volumetricFastExport", false);

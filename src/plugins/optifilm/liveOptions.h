@@ -13,7 +13,7 @@ inline bool memclear, smartKeyDrag, reduceFKLag, timelineFPSBoost, stopMDLCrash,
     flashGuard, // not a setting: on with deferScreenFlush on windows 11
     flushAfterGpuSync, // hidden key, cfg only, stays: part of deferScreenFlush, where it lets the held flushes go
     volumetricSinglePass, playheadRepaintTrim, volumetricCutFix, lockColumnRepaintFix, fastMotionCurves,
-    multicoreViewport, // off by default
+    multicoreViewport, // on by default
     multicoreExport, // off by default
     volumetricFast, // the viewport, needs volumetricSinglePass, off by default
     volumetricFastExport, // same for movie / image sequence exports, the checkbox in the Export Movie window
